@@ -769,11 +769,15 @@ class DecoderBlock(nn.Module):
         self.up = nn.Upsample(scale_factor=2, mode='trilinear', align_corners=False)
 
     def forward(self, x, skip=None):
-        x = self.up(x)
-        if os.environ.get("TM_CHANNELS_LAST") == "1" and not x.is_contiguous(memory_format=torch.channels_last_3d):
-            x = x.to(memory_format=torch.channels_last_3d)
-        if skip is not None:
-            x = torch.cat([x, skip], dim=1)
+        if os.environ.get("TM_FAST_UPSAMPLE") == "1" and x.is_cuda:
+            from fast_ops import fast_upsample2x_cat
+            x = fast_upsample2x_cat(x, skip)
+        else:
+            x = self.up(x)
+            if os.environ.get("TM_CHANNELS_LAST") == "1" and not x.is_contiguous(memory_format=torch.channels_last_3d):
+                x = x.to(memory_format=torch.channels_last_3d)
+            if skip is not None:
+                x = torch.cat([x, skip], dim=1)
         x = self.conv1(x)
         x = self.conv2(x)
         return x

@@ -901,3 +901,477 @@ class _FastInstanceNorm3dLeakyReLUFn(torch.autograd.Function):
 def fast_instancenorm3d_leaky_relu(x: torch.Tensor, eps: float = 1e-5, slope: float = 0.01):
     """Fused multi-block InstanceNorm3d (affine=False) + LeakyReLU."""
     return _FastInstanceNorm3dLeakyReLUFn.apply(x, eps, slope)
+
+
+# =============================================================================
+# 3. Fast Fused Trilinear Upsample (2x, align_corners=False) + Skip Cat
+#    (TM_FAST_UPSAMPLE=1) — supports channels_last_3d (NDHWC) and NCDHW, fp32/bf16
+# =============================================================================
+
+@triton.jit
+def _upsample2x_cat_nhwc_fwd_kernel(
+    x_ptr, skip_ptr, out_ptr,
+    D_in, H_in, W_in,
+    D_out, H_out, W_out,
+    C_x, C_skip, C_out,
+    has_skip: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Fused 2x trilinear upsample (align_corners=False) + channel concat in NDHWC.
+    Grid: (B * D_out * H_out, num_w_tiles * num_c_tiles)
+    Each c_tile is aligned with C_x (when C_x % BLOCK_C == 0) or handles boundary via mask.
+    """
+    bdh = tl.program_id(0)
+    wc_id = tl.program_id(1)
+    num_c_tiles = (C_out + BLOCK_C - 1) // BLOCK_C
+    c_tile = wc_id % num_c_tiles
+    w_tile = wc_id // num_c_tiles
+
+    dh = bdh % (D_out * H_out)
+    b = bdh // (D_out * H_out)
+    d_o = dh // H_out
+    h_o = dh % H_out
+
+    w_o = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w_o < W_out
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C_out
+
+    out_base = ((b.to(tl.int64) * D_out + d_o) * H_out + h_o) * W_out * C_out
+    out_ptrs = out_ptr + out_base + w_o[:, None].to(tl.int64) * C_out + c_offs[None, :]
+    omask = w_mask[:, None] & c_mask[None, :]
+
+    c_start = c_tile * BLOCK_C
+    if has_skip and c_start >= C_x:
+        # Pure skip copy tile
+        sc_offs = c_offs - C_x
+        smask = w_mask[:, None] & (sc_offs[None, :] < C_skip)
+        s_base = ((b.to(tl.int64) * D_out + d_o) * H_out + h_o) * W_out * C_skip
+        s_ptrs = skip_ptr + s_base + w_o[:, None].to(tl.int64) * C_skip + sc_offs[None, :]
+        sval = tl.load(s_ptrs, mask=smask, other=0.0)
+        tl.store(out_ptrs, sval, mask=omask)
+    else:
+        # Upsample x tile (C_x must be divisible by BLOCK_C for pure split, guarded in host)
+        d0 = d_o >> 1
+        d1 = tl.where((d_o & 1) == 0, tl.maximum(d0 - 1, 0), tl.minimum(d0 + 1, D_in - 1))
+        h0 = h_o >> 1
+        h1 = tl.where((h_o & 1) == 0, tl.maximum(h0 - 1, 0), tl.minimum(h0 + 1, H_in - 1))
+        w0 = w_o >> 1
+        w1 = tl.where((w_o & 1) == 0, tl.maximum(w0 - 1, 0), tl.minimum(w0 + 1, W_in - 1))
+
+        xmask = w_mask[:, None] & (c_offs[None, :] < C_x)
+        stride_b = (D_in * H_in * W_in * C_x)
+        stride_d = H_in * W_in * C_x
+        stride_h = W_in * C_x
+        xb = b.to(tl.int64) * stride_b
+
+        # Precompute 4 (d, h) base offsets
+        b00 = xb + d0.to(tl.int64) * stride_d + h0.to(tl.int64) * stride_h
+        b01 = xb + d0.to(tl.int64) * stride_d + h1.to(tl.int64) * stride_h
+        b10 = xb + d1.to(tl.int64) * stride_d + h0.to(tl.int64) * stride_h
+        b11 = xb + d1.to(tl.int64) * stride_d + h1.to(tl.int64) * stride_h
+
+        w0_off = w0[:, None].to(tl.int64) * C_x + c_offs[None, :]
+        w1_off = w1[:, None].to(tl.int64) * C_x + c_offs[None, :]
+
+        # Trilinear combination with exact weights 0.75 (primary) and 0.25 (neighbor)
+        v00 = 0.75 * tl.load(x_ptr + b00 + w0_off, mask=xmask, other=0.0).to(tl.float32) + \
+              0.25 * tl.load(x_ptr + b00 + w1_off, mask=xmask, other=0.0).to(tl.float32)
+        v01 = 0.75 * tl.load(x_ptr + b01 + w0_off, mask=xmask, other=0.0).to(tl.float32) + \
+              0.25 * tl.load(x_ptr + b01 + w1_off, mask=xmask, other=0.0).to(tl.float32)
+        v10 = 0.75 * tl.load(x_ptr + b10 + w0_off, mask=xmask, other=0.0).to(tl.float32) + \
+              0.25 * tl.load(x_ptr + b10 + w1_off, mask=xmask, other=0.0).to(tl.float32)
+        v11 = 0.75 * tl.load(x_ptr + b11 + w0_off, mask=xmask, other=0.0).to(tl.float32) + \
+              0.25 * tl.load(x_ptr + b11 + w1_off, mask=xmask, other=0.0).to(tl.float32)
+
+        v0 = 0.75 * v00 + 0.25 * v01
+        v1 = 0.75 * v10 + 0.25 * v11
+        uval = 0.75 * v0 + 0.25 * v1
+        tl.store(out_ptrs, uval, mask=xmask)
+
+
+@triton.jit
+def _upsample2x_nhwc_bwd_w_kernel(
+    dout_ptr, tmp_ptr,
+    D_out, H_out, W_in, W_out,
+    C_x, C_out,
+    BLOCK_W: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Pass 1 of separable 2x trilinear backward (NDHWC): contract W_out -> W_in."""
+    bdh = tl.program_id(0)
+    wc_id = tl.program_id(1)
+    num_c_tiles = (C_x + BLOCK_C - 1) // BLOCK_C
+    c_tile = wc_id % num_c_tiles
+    w_tile = wc_id // num_c_tiles
+
+    w = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w < W_in
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C_x
+    omask = w_mask[:, None] & c_mask[None, :]
+
+    ww_m1 = tl.where(w > 0, 0.25, 0.0)
+    ww_0 = tl.where(w == 0, 1.0, 0.75)
+    ww_1 = tl.where(w == (W_in - 1), 1.0, 0.75)
+    ww_2 = tl.where(w < (W_in - 1), 0.25, 0.0)
+
+    wo_m1 = 2 * w - 1
+    wo_0 = 2 * w
+    wo_1 = 2 * w + 1
+    wo_2 = 2 * w + 2
+
+    m_m1 = (wo_m1 >= 0) & w_mask
+    m_2 = (wo_2 < W_out) & w_mask
+
+    base_in = bdh.to(tl.int64) * W_out * C_out
+    acc = tl.load(dout_ptr + base_in + wo_m1[:, None].to(tl.int64) * C_out + c_offs[None, :], mask=m_m1[:, None] & c_mask[None, :], other=0.0).to(tl.float32) * ww_m1[:, None]
+    acc += tl.load(dout_ptr + base_in + wo_0[:, None].to(tl.int64) * C_out + c_offs[None, :], mask=omask, other=0.0).to(tl.float32) * ww_0[:, None]
+    acc += tl.load(dout_ptr + base_in + wo_1[:, None].to(tl.int64) * C_out + c_offs[None, :], mask=omask, other=0.0).to(tl.float32) * ww_1[:, None]
+    acc += tl.load(dout_ptr + base_in + wo_2[:, None].to(tl.int64) * C_out + c_offs[None, :], mask=m_2[:, None] & c_mask[None, :], other=0.0).to(tl.float32) * ww_2[:, None]
+
+    base_out = bdh.to(tl.int64) * W_in * C_x
+    tl.store(tmp_ptr + base_out + w[:, None].to(tl.int64) * C_x + c_offs[None, :], acc, mask=omask)
+
+
+@triton.jit
+def _upsample2x_nhwc_bwd_dh_kernel(
+    tmp_ptr, dx_ptr,
+    D_in, H_in, W_in,
+    D_out, H_out,
+    C_x,
+    BLOCK_W: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Pass 2 of separable 2x trilinear backward (NDHWC): contract D_out, H_out -> D_in, H_in."""
+    bdh = tl.program_id(0)
+    wc_id = tl.program_id(1)
+    num_c_tiles = (C_x + BLOCK_C - 1) // BLOCK_C
+    c_tile = wc_id % num_c_tiles
+    w_tile = wc_id // num_c_tiles
+
+    dh = bdh % (D_in * H_in)
+    b = bdh // (D_in * H_in)
+    d = dh // H_in
+    h = dh % H_in
+
+    w = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w < W_in
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C_x
+    omask = w_mask[:, None] & c_mask[None, :]
+
+    stride_b = D_out * H_out * W_in * C_x
+    stride_d = H_out * W_in * C_x
+    stride_h = W_in * C_x
+    ob = b.to(tl.int64) * stride_b
+    wc_off = w[:, None].to(tl.int64) * C_x + c_offs[None, :]
+
+    acc = tl.zeros([BLOCK_W, BLOCK_C], dtype=tl.float32)
+    for id_ in tl.static_range(4):
+        do = 2 * d + (id_ - 1)
+        if id_ == 0:
+            wd = 0.25 if d > 0 else 0.0
+        elif id_ == 1:
+            wd = 1.0 if d == 0 else 0.75
+        elif id_ == 2:
+            wd = 1.0 if d == (D_in - 1) else 0.75
+        else:
+            wd = 0.25 if d < (D_in - 1) else 0.0
+        if wd > 0.0:
+            d_base = ob + do.to(tl.int64) * stride_d
+            for ih_ in tl.static_range(4):
+                ho = 2 * h + (ih_ - 1)
+                if ih_ == 0:
+                    wh = 0.25 if h > 0 else 0.0
+                elif ih_ == 1:
+                    wh = 1.0 if h == 0 else 0.75
+                elif ih_ == 2:
+                    wh = 1.0 if h == (H_in - 1) else 0.75
+                else:
+                    wh = 0.25 if h < (H_in - 1) else 0.0
+                if wh > 0.0:
+                    dh_base = d_base + ho.to(tl.int64) * stride_h
+                    acc += (wd * wh) * tl.load(tmp_ptr + dh_base + wc_off, mask=omask, other=0.0).to(tl.float32)
+
+    dx_base = ((b.to(tl.int64) * D_in + d) * H_in + h) * W_in * C_x
+    tl.store(dx_ptr + dx_base + wc_off, acc, mask=omask)
+
+
+@triton.jit
+def _copy_skip_grad_nhwc_kernel(
+    dout_ptr, dskip_ptr,
+    M, C_x, C_skip, C_out,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Extract dout[..., C_x:C_x+C_skip] into contiguous NDHWC dskip."""
+    m_tile = tl.program_id(0)
+    c_tile = tl.program_id(1)
+    m_offs = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = (m_offs[:, None] < M) & (c_offs[None, :] < C_skip)
+
+    src_ptrs = dout_ptr + m_offs[:, None].to(tl.int64) * C_out + (C_x + c_offs[None, :])
+    dst_ptrs = dskip_ptr + m_offs[:, None].to(tl.int64) * C_skip + c_offs[None, :]
+    val = tl.load(src_ptrs, mask=mask, other=0.0)
+    tl.store(dst_ptrs, val, mask=mask)
+
+
+# --- Contiguous NCDHW version of 2x trilinear upsample + cat ---
+
+@triton.jit
+def _upsample2x_nchw_fwd_kernel(
+    x_ptr, out_ptr,
+    D_in, H_in, W_in,
+    D_out, H_out, W_out,
+    BLOCK_W: tl.constexpr,
+):
+    """Fast 2x trilinear upsample (align_corners=False) in NCDHW, writes into out[:, :C_x]."""
+    bcdh = tl.program_id(0)
+    w_tile = tl.program_id(1)
+
+    dh = bcdh % (D_out * H_out)
+    bc = bcdh // (D_out * H_out)
+    d_o = dh // H_out
+    h_o = dh % H_out
+
+    w_o = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w_o < W_out
+
+    d0 = d_o >> 1
+    d1 = tl.where((d_o & 1) == 0, tl.maximum(d0 - 1, 0), tl.minimum(d0 + 1, D_in - 1))
+    h0 = h_o >> 1
+    h1 = tl.where((h_o & 1) == 0, tl.maximum(h0 - 1, 0), tl.minimum(h0 + 1, H_in - 1))
+    w0 = w_o >> 1
+    w1 = tl.where((w_o & 1) == 0, tl.maximum(w0 - 1, 0), tl.minimum(w0 + 1, W_in - 1))
+
+    in_bc = bc.to(tl.int64) * (D_in * H_in * W_in)
+    sd = H_in * W_in
+    b00 = in_bc + d0.to(tl.int64) * sd + h0.to(tl.int64) * W_in
+    b01 = in_bc + d0.to(tl.int64) * sd + h1.to(tl.int64) * W_in
+    b10 = in_bc + d1.to(tl.int64) * sd + h0.to(tl.int64) * W_in
+    b11 = in_bc + d1.to(tl.int64) * sd + h1.to(tl.int64) * W_in
+
+    v00 = 0.75 * tl.load(x_ptr + b00 + w0, mask=w_mask, other=0.0).to(tl.float32) + \
+          0.25 * tl.load(x_ptr + b00 + w1, mask=w_mask, other=0.0).to(tl.float32)
+    v01 = 0.75 * tl.load(x_ptr + b01 + w0, mask=w_mask, other=0.0).to(tl.float32) + \
+          0.25 * tl.load(x_ptr + b01 + w1, mask=w_mask, other=0.0).to(tl.float32)
+    v10 = 0.75 * tl.load(x_ptr + b10 + w0, mask=w_mask, other=0.0).to(tl.float32) + \
+          0.25 * tl.load(x_ptr + b10 + w1, mask=w_mask, other=0.0).to(tl.float32)
+    v11 = 0.75 * tl.load(x_ptr + b11 + w0, mask=w_mask, other=0.0).to(tl.float32) + \
+          0.25 * tl.load(x_ptr + b11 + w1, mask=w_mask, other=0.0).to(tl.float32)
+
+    val = 0.75 * (0.75 * v00 + 0.25 * v01) + 0.25 * (0.75 * v10 + 0.25 * v11)
+    out_off = (bc.to(tl.int64) * D_out * H_out + d_o * H_out + h_o) * W_out + w_o
+    tl.store(out_ptr + out_off, val, mask=w_mask)
+
+
+@triton.jit
+def _upsample2x_nchw_bwd_kernel(
+    dout_ptr, dx_ptr,
+    D_in, H_in, W_in,
+    D_out, H_out, W_out,
+    BLOCK_W: tl.constexpr,
+):
+    bcdh = tl.program_id(0)
+    w_tile = tl.program_id(1)
+
+    dh = bcdh % (D_in * H_in)
+    bc = bcdh // (D_in * H_in)
+    d = dh // H_in
+    h = dh % H_in
+
+    w = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w < W_in
+
+    ww_m1 = tl.where(w > 0, 0.25, 0.0)
+    ww_0 = tl.where(w == 0, 1.0, 0.75)
+    ww_1 = tl.where(w == (W_in - 1), 1.0, 0.75)
+    ww_2 = tl.where(w < (W_in - 1), 0.25, 0.0)
+
+    wo_m1 = 2 * w - 1
+    wo_0 = 2 * w
+    wo_1 = 2 * w + 1
+    wo_2 = 2 * w + 2
+
+    m_m1 = (wo_m1 >= 0) & w_mask
+    m_2 = (wo_2 < W_out) & w_mask
+
+    out_bc = bc.to(tl.int64) * (D_out * H_out * W_out)
+    sd = H_out * W_out
+    acc = tl.zeros([BLOCK_W], dtype=tl.float32)
+
+    for id_ in tl.static_range(4):
+        do = 2 * d + (id_ - 1)
+        if id_ == 0:
+            wd = 0.25 if d > 0 else 0.0
+        elif id_ == 1:
+            wd = 1.0 if d == 0 else 0.75
+        elif id_ == 2:
+            wd = 1.0 if d == (D_in - 1) else 0.75
+        else:
+            wd = 0.25 if d < (D_in - 1) else 0.0
+        if wd > 0.0:
+            d_base = out_bc + do.to(tl.int64) * sd
+            for ih_ in tl.static_range(4):
+                ho = 2 * h + (ih_ - 1)
+                if ih_ == 0:
+                    wh = 0.25 if h > 0 else 0.0
+                elif ih_ == 1:
+                    wh = 1.0 if h == 0 else 0.75
+                elif ih_ == 2:
+                    wh = 1.0 if h == (H_in - 1) else 0.75
+                else:
+                    wh = 0.25 if h < (H_in - 1) else 0.0
+                if wh > 0.0:
+                    dh_base = d_base + ho.to(tl.int64) * W_out
+                    row_acc = tl.load(dout_ptr + dh_base + wo_m1, mask=m_m1, other=0.0).to(tl.float32) * ww_m1
+                    row_acc += tl.load(dout_ptr + dh_base + wo_0, mask=w_mask, other=0.0).to(tl.float32) * ww_0
+                    row_acc += tl.load(dout_ptr + dh_base + wo_1, mask=w_mask, other=0.0).to(tl.float32) * ww_1
+                    row_acc += tl.load(dout_ptr + dh_base + wo_2, mask=m_2, other=0.0).to(tl.float32) * ww_2
+                    acc += (wd * wh) * row_acc
+
+    dx_off = (bc.to(tl.int64) * D_in * H_in + d * H_in + h) * W_in + w
+    tl.store(dx_ptr + dx_off, acc, mask=w_mask)
+
+
+class _FastUpsample2xCatFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, skip: torch.Tensor | None):
+        B, C_x, D_in, H_in, W_in = x.shape
+        D_out, H_out, W_out = D_in * 2, H_in * 2, W_in * 2
+        has_skip = skip is not None
+        C_skip = skip.shape[1] if has_skip else 0
+        C_out = C_x + C_skip
+
+        is_cl = x.is_contiguous(memory_format=torch.channels_last_3d)
+        if is_cl and (C_x % 16 == 0):
+            if has_skip:
+                if skip.dtype != x.dtype:
+                    skip = skip.to(x.dtype)
+                if not skip.is_contiguous(memory_format=torch.channels_last_3d):
+                    skip = skip.contiguous(memory_format=torch.channels_last_3d)
+            out = torch.empty(
+                (B, C_out, D_out, H_out, W_out),
+                dtype=x.dtype, device=x.device,
+                memory_format=torch.channels_last_3d,
+            )
+            BLOCK_C = 16 if (C_x % 32 != 0 or (has_skip and C_skip % 32 != 0)) else 32
+            BLOCK_W = 32 if BLOCK_C == 16 else 16
+            num_w_tiles = triton.cdiv(W_out, BLOCK_W)
+            num_c_tiles = triton.cdiv(C_out, BLOCK_C)
+            _upsample2x_cat_nhwc_fwd_kernel[(B * D_out * H_out, num_w_tiles * num_c_tiles)](
+                x, skip if has_skip else x, out,
+                D_in, H_in, W_in, D_out, H_out, W_out,
+                C_x, C_skip, C_out,
+                has_skip=has_skip,
+                BLOCK_W=BLOCK_W, BLOCK_C=BLOCK_C,
+                num_warps=4,
+            )
+            ctx.meta = (B, C_x, C_skip, D_in, H_in, W_in, True, x.dtype)
+            return out
+        else:
+            if not x.is_contiguous():
+                x = x.contiguous()
+            out = torch.empty((B, C_out, D_out, H_out, W_out), dtype=x.dtype, device=x.device)
+            # Note: for B == 1, out[:, :C_x] is a contiguous prefix!
+            if B == 1:
+                BLOCK_W = 128
+                _upsample2x_nchw_fwd_kernel[(C_x * D_out * H_out, triton.cdiv(W_out, BLOCK_W))](
+                    x, out[:, :C_x],
+                    D_in, H_in, W_in, D_out, H_out, W_out,
+                    BLOCK_W=BLOCK_W, num_warps=4,
+                )
+                if has_skip:
+                    out[:, C_x:].copy_(skip.to(x.dtype) if skip.dtype != x.dtype else skip)
+            else:
+                up = torch.empty((B, C_x, D_out, H_out, W_out), dtype=x.dtype, device=x.device)
+                BLOCK_W = 128
+                _upsample2x_nchw_fwd_kernel[(B * C_x * D_out * H_out, triton.cdiv(W_out, BLOCK_W))](
+                    x, up,
+                    D_in, H_in, W_in, D_out, H_out, W_out,
+                    BLOCK_W=BLOCK_W, num_warps=4,
+                )
+                if has_skip:
+                    out[:, :C_x].copy_(up)
+                    out[:, C_x:].copy_(skip.to(x.dtype) if skip.dtype != x.dtype else skip)
+                else:
+                    out = up
+            ctx.meta = (B, C_x, C_skip, D_in, H_in, W_in, False, x.dtype)
+            return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        B, C_x, C_skip, D_in, H_in, W_in, is_cl, x_dtype = ctx.meta
+        D_out, H_out, W_out = D_in * 2, H_in * 2, W_in * 2
+        C_out = C_x + C_skip
+
+        if is_cl:
+            if not grad_out.is_contiguous(memory_format=torch.channels_last_3d):
+                grad_out = grad_out.contiguous(memory_format=torch.channels_last_3d)
+            dx = torch.empty(
+                (B, C_x, D_in, H_in, W_in),
+                dtype=x_dtype, device=grad_out.device,
+                memory_format=torch.channels_last_3d,
+            )
+            BLOCK_C = 16 if (C_x % 32 != 0) else 32
+            BLOCK_W = 32 if BLOCK_C == 16 else 16
+            num_w_tiles = triton.cdiv(W_in, BLOCK_W)
+            num_c_tiles = triton.cdiv(C_x, BLOCK_C)
+            tmp_w = torch.empty(
+                (B, D_out, H_out, W_in, C_x),
+                dtype=x_dtype, device=grad_out.device,
+            )
+            _upsample2x_nhwc_bwd_w_kernel[(B * D_out * H_out, num_w_tiles * num_c_tiles)](
+                grad_out, tmp_w,
+                D_out, H_out, W_in, W_out,
+                C_x, C_out,
+                BLOCK_W=BLOCK_W, BLOCK_C=BLOCK_C,
+                num_warps=4,
+            )
+            _upsample2x_nhwc_bwd_dh_kernel[(B * D_in * H_in, num_w_tiles * num_c_tiles)](
+                tmp_w, dx,
+                D_in, H_in, W_in, D_out, H_out,
+                C_x,
+                BLOCK_W=BLOCK_W, BLOCK_C=BLOCK_C,
+                num_warps=4,
+            )
+            del tmp_w
+            if C_skip > 0:
+                dskip = torch.empty(
+                    (B, C_skip, D_out, H_out, W_out),
+                    dtype=x_dtype, device=grad_out.device,
+                    memory_format=torch.channels_last_3d,
+                )
+                M = B * D_out * H_out * W_out
+                BC_S = 16 if C_skip <= 16 else 32
+                BM_S = 1024 // BC_S
+                _copy_skip_grad_nhwc_kernel[(triton.cdiv(M, BM_S), triton.cdiv(C_skip, BC_S))](
+                    grad_out, dskip,
+                    M, C_x, C_skip, C_out,
+                    BLOCK_M=BM_S, BLOCK_C=BC_S,
+                    num_warps=4,
+                )
+            else:
+                dskip = None
+            return dx, dskip
+        else:
+            if not grad_out.is_contiguous():
+                grad_out = grad_out.contiguous()
+            dx = torch.empty((B, C_x, D_in, H_in, W_in), dtype=x_dtype, device=grad_out.device)
+            dout_x = grad_out[:, :C_x] if B == 1 else grad_out[:, :C_x].contiguous()
+            BLOCK_W = 64
+            _upsample2x_nchw_bwd_kernel[(B * C_x * D_in * H_in, triton.cdiv(W_in, BLOCK_W))](
+                dout_x, dx,
+                D_in, H_in, W_in, D_out, H_out, W_out,
+                BLOCK_W=BLOCK_W, num_warps=4,
+            )
+            dskip = grad_out[:, C_x:] if C_skip > 0 else None
+            return dx, dskip
+
+
+def fast_upsample2x_cat(x: torch.Tensor, skip: torch.Tensor | None):
+    """Fused 2x trilinear upsample (align_corners=False) + optional channel cat."""
+    return _FastUpsample2xCatFn.apply(x, skip)
