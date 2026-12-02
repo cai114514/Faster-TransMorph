@@ -41,9 +41,11 @@ class Mlp(nn.Module):
     def forward(self, x):
         x = self.fc1(x)
         x = self.act(x)
-        x = self.drop(x)
+        if self.drop.p > 0.0:
+            x = self.drop(x)
         x = self.fc2(x)
-        x = self.drop(x)
+        if self.drop.p > 0.0:
+            x = self.drop(x)
         return x
 
 
@@ -136,6 +138,33 @@ class WindowAttention(nn.Module):
             mask: (0/-inf) mask with shape of (num_windows, Wh*Ww, Wh*Ww, Wt*Ww) or None
         """
         B_, N, C = x.shape #(num_windows*B, Wh*Ww*Wt, C)
+        if os.environ.get("TM_FAST_SWIN") == "1" and x.is_cuda and self.attn_drop.p == 0.0:
+            qkv = self.qkv(x).reshape(B_, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4).contiguous()
+            q, k, v = qkv[0], qkv[1], qkv[2]
+            attn_bias = None
+            if self.rpe:
+                rpb = self.relative_position_bias_table[self.relative_position_index.view(-1)].view(
+                    N, N, self.num_heads
+                ).permute(2, 0, 1).unsqueeze(0).to(q.dtype)
+                attn_bias = rpb
+            if mask is not None:
+                nW = mask.shape[0]
+                m = mask.to(q.dtype).unsqueeze(1)  # (nW, 1, N, N)
+                if attn_bias is not None:
+                    attn_bias = attn_bias + m
+                else:
+                    attn_bias = m
+                if B_ != nW:
+                    attn_bias = attn_bias.unsqueeze(0).expand(B_ // nW, -1, -1, -1, -1).reshape(B_, self.num_heads, N, N)
+            if attn_bias is not None and not attn_bias.is_contiguous():
+                attn_bias = attn_bias.contiguous()
+            x = nnf.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias, scale=self.scale)
+            x = x.transpose(1, 2).reshape(B_, N, C)
+            x = self.proj(x)
+            if self.proj_drop.p > 0.0:
+                x = self.proj_drop(x)
+            return x
+
         qkv = self.qkv(x).reshape(B_, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]  # make torchscript happy (cannot use tensor as tuple)
 
@@ -220,33 +249,43 @@ class SwinTransformerBlock(nn.Module):
         pad_r = (self.window_size[0] - H % self.window_size[0]) % self.window_size[0]
         pad_b = (self.window_size[1] - W % self.window_size[1]) % self.window_size[1]
         pad_h = (self.window_size[2] - T % self.window_size[2]) % self.window_size[2]
-        x = nnf.pad(x, (0, 0, pad_f, pad_h, pad_t, pad_b, pad_l, pad_r))
+        if pad_r > 0 or pad_b > 0 or pad_h > 0:
+            x = nnf.pad(x, (0, 0, pad_f, pad_h, pad_t, pad_b, pad_l, pad_r))
         _, Hp, Wp, Tp, _ = x.shape
 
-        # cyclic shift
-        if min(self.shift_size) > 0:
-            shifted_x = torch.roll(x, shifts=(-self.shift_size[0], -self.shift_size[1], -self.shift_size[2]), dims=(1, 2, 3))
-            attn_mask = mask_matrix
+        use_fast_swin = (os.environ.get("TM_FAST_SWIN") == "1") and x.is_cuda
+        has_shift = min(self.shift_size) > 0
+        attn_mask = mask_matrix if has_shift else None
+
+        if use_fast_swin:
+            from fast_ops import fast_roll_window_partition_3d, fast_window_reverse_roll_3d
+            sh = self.shift_size if has_shift else (0, 0, 0)
+            x_windows = fast_roll_window_partition_3d(x, self.window_size, sh)
+            attn_windows = self.attn(x_windows, mask=attn_mask)
+            x = fast_window_reverse_roll_3d(attn_windows, Hp, Wp, Tp, self.window_size, sh)
         else:
-            shifted_x = x
-            attn_mask = None
+            # cyclic shift
+            if has_shift:
+                shifted_x = torch.roll(x, shifts=(-self.shift_size[0], -self.shift_size[1], -self.shift_size[2]), dims=(1, 2, 3))
+            else:
+                shifted_x = x
 
-        # partition windows
-        x_windows = window_partition(shifted_x, self.window_size)  # nW*B, window_size, window_size, window_size, C
-        x_windows = x_windows.view(-1, self.window_size[0] * self.window_size[1] * self.window_size[2], C)  # nW*B, window_size*window_size*window_size, C
+            # partition windows
+            x_windows = window_partition(shifted_x, self.window_size)  # nW*B, window_size, window_size, window_size, C
+            x_windows = x_windows.view(-1, self.window_size[0] * self.window_size[1] * self.window_size[2], C)  # nW*B, window_size*window_size*window_size, C
 
-        # W-MSA/SW-MSA
-        attn_windows = self.attn(x_windows, mask=attn_mask)  # nW*B, window_size*window_size*window_size, C
+            # W-MSA/SW-MSA
+            attn_windows = self.attn(x_windows, mask=attn_mask)  # nW*B, window_size*window_size*window_size, C
 
-        # merge windows
-        attn_windows = attn_windows.view(-1, self.window_size[0], self.window_size[1], self.window_size[2], C)
-        shifted_x = window_reverse(attn_windows, self.window_size, Hp, Wp, Tp)  # B H' W' L' C
+            # merge windows
+            attn_windows = attn_windows.view(-1, self.window_size[0], self.window_size[1], self.window_size[2], C)
+            shifted_x = window_reverse(attn_windows, self.window_size, Hp, Wp, Tp)  # B H' W' L' C
 
-        # reverse cyclic shift
-        if min(self.shift_size) > 0:
-            x = torch.roll(shifted_x, shifts=(self.shift_size[0], self.shift_size[1], self.shift_size[2]), dims=(1, 2, 3))
-        else:
-            x = shifted_x
+            # reverse cyclic shift
+            if has_shift:
+                x = torch.roll(shifted_x, shifts=(self.shift_size[0], self.shift_size[1], self.shift_size[2]), dims=(1, 2, 3))
+            else:
+                x = shifted_x
 
         if pad_r > 0 or pad_b > 0 or pad_h > 0:
             x = x[:, :H, :W, :T, :].contiguous()
@@ -366,6 +405,7 @@ class BasicLayer(nn.Module):
             self.downsample = downsample(dim=dim, norm_layer=norm_layer, reduce_factor=self.pat_merg_rf)
         else:
             self.downsample = None
+        self._mask_cache = {}
 
     def forward(self, x, H, W, T):
         """ Forward function.
@@ -373,32 +413,39 @@ class BasicLayer(nn.Module):
             x: Input feature, tensor size (B, H*W, C).
             H, W: Spatial resolution of the input feature.
         """
+        use_fast_swin = (os.environ.get("TM_FAST_SWIN") == "1")
+        cache_key = (H, W, T, x.device, x.dtype)
+        if use_fast_swin and cache_key in self._mask_cache:
+            attn_mask = self._mask_cache[cache_key]
+        else:
+            # calculate attention mask for SW-MSA
+            Hp = int(np.ceil(H / self.window_size[0])) * self.window_size[0]
+            Wp = int(np.ceil(W / self.window_size[1])) * self.window_size[1]
+            Tp = int(np.ceil(T / self.window_size[2])) * self.window_size[2]
+            img_mask = torch.zeros((1, Hp, Wp, Tp, 1), device=x.device)  # 1 Hp Wp 1
+            h_slices = (slice(0, -self.window_size[0]),
+                        slice(-self.window_size[0], -self.shift_size[0]),
+                        slice(-self.shift_size[0], None))
+            w_slices = (slice(0, -self.window_size[1]),
+                        slice(-self.window_size[1], -self.shift_size[1]),
+                        slice(-self.shift_size[1], None))
+            t_slices = (slice(0, -self.window_size[2]),
+                        slice(-self.window_size[2], -self.shift_size[2]),
+                        slice(-self.shift_size[2], None))
+            cnt = 0
+            for h in h_slices:
+                for w in w_slices:
+                    for t in t_slices:
+                        img_mask[:, h, w, t, :] = cnt
+                        cnt += 1
 
-        # calculate attention mask for SW-MSA
-        Hp = int(np.ceil(H / self.window_size[0])) * self.window_size[0]
-        Wp = int(np.ceil(W / self.window_size[1])) * self.window_size[1]
-        Tp = int(np.ceil(T / self.window_size[2])) * self.window_size[2]
-        img_mask = torch.zeros((1, Hp, Wp, Tp, 1), device=x.device)  # 1 Hp Wp 1
-        h_slices = (slice(0, -self.window_size[0]),
-                    slice(-self.window_size[0], -self.shift_size[0]),
-                    slice(-self.shift_size[0], None))
-        w_slices = (slice(0, -self.window_size[1]),
-                    slice(-self.window_size[1], -self.shift_size[1]),
-                    slice(-self.shift_size[1], None))
-        t_slices = (slice(0, -self.window_size[2]),
-                    slice(-self.window_size[2], -self.shift_size[2]),
-                    slice(-self.shift_size[2], None))
-        cnt = 0
-        for h in h_slices:
-            for w in w_slices:
-                for t in t_slices:
-                    img_mask[:, h, w, t, :] = cnt
-                    cnt += 1
-
-        mask_windows = window_partition(img_mask, self.window_size)  # nW, window_size, window_size, 1
-        mask_windows = mask_windows.view(-1, self.window_size[0] * self.window_size[1] * self.window_size[2])
-        attn_mask = mask_windows.unsqueeze(1) - mask_windows.unsqueeze(2)
-        attn_mask = attn_mask.masked_fill(attn_mask != 0, float(-100.0)).masked_fill(attn_mask == 0, float(0.0))
+            mask_windows = window_partition(img_mask, self.window_size)  # nW, window_size, window_size, 1
+            mask_windows = mask_windows.view(-1, self.window_size[0] * self.window_size[1] * self.window_size[2])
+            attn_mask = mask_windows.unsqueeze(1) - mask_windows.unsqueeze(2)
+            attn_mask = attn_mask.masked_fill(attn_mask != 0, float(-100.0)).masked_fill(attn_mask == 0, float(0.0))
+            if use_fast_swin:
+                attn_mask = attn_mask.to(x.dtype)
+                self._mask_cache[cache_key] = attn_mask
 
         for blk in self.blocks:
             blk.H, blk.W, blk.T = H, W, T

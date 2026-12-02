@@ -1797,3 +1797,180 @@ def fast_grad3d_l2(y_pred: torch.Tensor, loss_mult=None):
         return None
     mult = 1.0 if loss_mult is None else float(loss_mult)
     return _FastGrad3dL2Fn.apply(y_pred, mult)
+
+
+# =============================================================================
+# 6. Fast Fused 3D Cyclic-Shift + Window Partition & Reverse (TM_FAST_SWIN=1)
+#    Exact N0 permutation replacing 3x torch.roll + permute + contiguous.
+# =============================================================================
+
+@triton.jit
+def _roll_win_part_3d_kernel(
+    x_ptr, out_ptr,
+    H, W, T, C,
+    wh, ww, wt,
+    sh, sw, st,
+    nh, nw, nt,
+    BLOCK_C: tl.constexpr,
+):
+    """Fused roll(shifts=(-sh, -sw, -st)) + window_partition(wh, ww, wt).
+    x:   (B, H, W, T, C) contiguous
+    out: (B * nh * nw * nt, wh * ww * wt, C) contiguous
+    Grid: (B * nh * nw * nt * wh * ww * wt, cdiv(C, BLOCK_C))
+    """
+    tok = tl.program_id(0)
+    c_tile = tl.program_id(1)
+
+    win_vol = wh * ww * wt
+    win_id = tok // win_vol
+    loc = tok % win_vol
+
+    lh = loc // (ww * wt)
+    rem_l = loc % (ww * wt)
+    lw = rem_l // wt
+    lt = rem_l % wt
+
+    nW = nh * nw * nt
+    b = win_id // nW
+    w_flat = win_id % nW
+    ih = w_flat // (nw * nt)
+    rem_w = w_flat % (nw * nt)
+    iw = rem_w // nt
+    it = rem_w % nt
+
+    h_src = (ih * wh + lh + sh) % H
+    w_src = (iw * ww + lw + sw) % W
+    t_src = (it * wt + lt + st) % T
+
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+
+    src_off = (((b.to(tl.int64) * H + h_src) * W + w_src) * T + t_src) * C + c_offs
+    dst_off = tok.to(tl.int64) * C + c_offs
+    val = tl.load(x_ptr + src_off, mask=c_mask, other=0.0)
+    tl.store(out_ptr + dst_off, val, mask=c_mask)
+
+
+@triton.jit
+def _win_rev_roll_3d_kernel(
+    win_ptr, out_ptr,
+    H, W, T, C,
+    wh, ww, wt,
+    sh, sw, st,
+    nh, nw, nt,
+    BLOCK_C: tl.constexpr,
+):
+    """Exact inverse: window_reverse(wh, ww, wt) + roll(shifts=(+sh, +sw, +st)).
+    win: (B * nh * nw * nt, wh * ww * wt, C) contiguous
+    out: (B, H, W, T, C) contiguous
+    Grid: (B * H * W * T, cdiv(C, BLOCK_C))
+    """
+    pos = tl.program_id(0)
+    c_tile = tl.program_id(1)
+
+    vol = H * W * T
+    b = pos // vol
+    rem = pos % vol
+    h_dst = rem // (W * T)
+    rem2 = rem % (W * T)
+    w_dst = rem2 // T
+    t_dst = rem2 % T
+
+    # out[h_dst, w_dst, t_dst] comes from shifted_x[(h_dst - sh) % H, ...]
+    h_s = (h_dst - sh + H) % H
+    w_s = (w_dst - sw + W) % W
+    t_s = (t_dst - st + T) % T
+
+    ih = h_s // wh
+    lh = h_s % wh
+    iw = w_s // ww
+    lw = w_s % ww
+    it = t_s // wt
+    lt = t_s % wt
+
+    win_id = ((b.to(tl.int64) * nh + ih) * nw + iw) * nt + it
+    loc = (lh * ww + lw) * wt + lt
+    tok = win_id * (wh * ww * wt) + loc
+
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+
+    val = tl.load(win_ptr + tok * C + c_offs, mask=c_mask, other=0.0)
+    tl.store(out_ptr + pos.to(tl.int64) * C + c_offs, val, mask=c_mask)
+
+
+class _FastRollWindowPartition3DFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, wh: int, ww: int, wt: int, sh: int, sw: int, st: int):
+        if not x.is_contiguous():
+            x = x.contiguous()
+        B, H, W, T, C = x.shape
+        nh, nw, nt = H // wh, W // ww, T // wt
+        out = torch.empty((B * nh * nw * nt, wh * ww * wt, C), dtype=x.dtype, device=x.device)
+        BLOCK_C = min(512, triton.next_power_of_2(C))
+        _roll_win_part_3d_kernel[(B * H * W * T, triton.cdiv(C, BLOCK_C))](
+            x, out, H, W, T, C, wh, ww, wt, sh, sw, st, nh, nw, nt,
+            BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        ctx.meta = (B, H, W, T, C, wh, ww, wt, sh, sw, st, nh, nw, nt)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        B, H, W, T, C, wh, ww, wt, sh, sw, st, nh, nw, nt = ctx.meta
+        if not grad_out.is_contiguous():
+            grad_out = grad_out.contiguous()
+        dx = torch.empty((B, H, W, T, C), dtype=grad_out.dtype, device=grad_out.device)
+        BLOCK_C = min(512, triton.next_power_of_2(C))
+        _win_rev_roll_3d_kernel[(B * H * W * T, triton.cdiv(C, BLOCK_C))](
+            grad_out, dx, H, W, T, C, wh, ww, wt, sh, sw, st, nh, nw, nt,
+            BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        return dx, None, None, None, None, None, None
+
+
+class _FastWindowReverseRoll3DFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, windows: torch.Tensor, H: int, W: int, T: int, wh: int, ww: int, wt: int, sh: int, sw: int, st: int):
+        if not windows.is_contiguous():
+            windows = windows.contiguous()
+        nWB, N, C = windows.shape
+        nh, nw, nt = H // wh, W // ww, T // wt
+        B = nWB // (nh * nw * nt)
+        out = torch.empty((B, H, W, T, C), dtype=windows.dtype, device=windows.device)
+        BLOCK_C = min(512, triton.next_power_of_2(C))
+        _win_rev_roll_3d_kernel[(B * H * W * T, triton.cdiv(C, BLOCK_C))](
+            windows, out, H, W, T, C, wh, ww, wt, sh, sw, st, nh, nw, nt,
+            BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        ctx.meta = (B, H, W, T, C, wh, ww, wt, sh, sw, st, nh, nw, nt)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        B, H, W, T, C, wh, ww, wt, sh, sw, st, nh, nw, nt = ctx.meta
+        if not grad_out.is_contiguous():
+            grad_out = grad_out.contiguous()
+        dw = torch.empty((B * nh * nw * nt, wh * ww * wt, C), dtype=grad_out.dtype, device=grad_out.device)
+        BLOCK_C = min(512, triton.next_power_of_2(C))
+        _roll_win_part_3d_kernel[(B * H * W * T, triton.cdiv(C, BLOCK_C))](
+            grad_out, dw, H, W, T, C, wh, ww, wt, sh, sw, st, nh, nw, nt,
+            BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        return dw, None, None, None, None, None, None, None, None, None
+
+
+def fast_roll_window_partition_3d(x: torch.Tensor, window_size, shift_size):
+    return _FastRollWindowPartition3DFn.apply(
+        x,
+        int(window_size[0]), int(window_size[1]), int(window_size[2]),
+        int(shift_size[0]), int(shift_size[1]), int(shift_size[2]),
+    )
+
+
+def fast_window_reverse_roll_3d(windows: torch.Tensor, H: int, W: int, T: int, window_size, shift_size):
+    return _FastWindowReverseRoll3DFn.apply(
+        windows, int(H), int(W), int(T),
+        int(window_size[0]), int(window_size[1]), int(window_size[2]),
+        int(shift_size[0]), int(shift_size[1]), int(shift_size[2]),
+    )
