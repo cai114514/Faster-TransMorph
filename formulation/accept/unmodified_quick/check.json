@@ -1,0 +1,50 @@
+{
+ "status": "PASS",
+ "final": false,
+ "n1": false,
+ "quick": true,
+ "skip_timing": false,
+ "tree": "/s3_1/s3_1/home/ZhangRunXun/rba/work/transmorph_formulation/accept_trees/unmodified",
+ "config": null,
+ "environment": {},
+ "correctness": {
+  "passed": true,
+  "stage": "structure (quick: gates 1 and 3 not run)",
+  "bitwise": false,
+  "measured_tier": "N1",
+  "numerics": {
+   "status": "PASS",
+   "bitwise": false,
+   "bitwise_count": 442,
+   "measured_tier": "N1",
+   "checked": 1884,
+   "exact_failures": [],
+   "errors": [],
+   "violations_diagnostic_only": 0,
+   "report": "/tmp/out/unmodified_quick/numerics_compare.json"
+  }
+ },
+ "performance": null,
+ "source_digest": "4e894d7d0112ad078eccae757b020f012006619643f853b0eb18797cc5ae05c2",
+ "inputs": [
+  {
+   "phase": "start",
+   "ok": true,
+   "checked": 3,
+   "mismatches": []
+  },
+  {
+   "phase": "end",
+   "ok": true,
+   "checked": 3,
+   "mismatches": []
+  }
+ ],
+ "cost": {
+  "gpu_seconds": 10.92,
+  "gpu_hours": 0.003,
+  "gpu_runs": 1
+ },
+ "evaluator_sha256": "8746f3f2efd14cac7ea09c28f5814daed367806edfa7927ca71a7a5aa4f70a15",
+ "finished": "2026-12-02T14:48:30"
+}

@@ -1,0 +1,46 @@
+{
+ "task": "TransMorph 3D brain MRI deformable registration (junyuchen245/TransMorph@6357a1d7, IXI 160x192x224, NCC_vxm + Grad3d L2, Adam amsgrad) on 1x NVIDIA A800-SXM4-80GB",
+ "reference_commit": "6357a1d7fc44c36db9b1d1ccaa372409253142cf",
+ "runs_count": 3,
+ "total_s_runs": [
+  25.2337,
+  25.2387,
+  25.246
+ ],
+ "total_s": 25.2394,
+ "iterations_timed": 40,
+ "s_per_iteration": 0.630986,
+ "spread": 0.0005,
+ "window_ratio": 0.9998,
+ "peak_memory_allocated_gib": 12.092,
+ "startup_to_first_iteration_s": 4.96,
+ "fingerprint": {
+  "dataset_name": "IXI",
+  "model_variant": "TransMorph",
+  "img_size": [
+   160,
+   192,
+   224
+  ],
+  "batch_size": 1,
+  "warmup": 10,
+  "window": 20,
+  "repeats": 2,
+  "mode": "time",
+  "gpu_name": "NVIDIA A800-SXM4-80GB",
+  "gpu_uuid": "c50fd348-3701-3869-c390-b788403206cf",
+  "torch": "2.8.0+cu128",
+  "cuda": "12.8",
+  "cudnn": 91002,
+  "python": "3.11.18",
+  "math_mode": {
+   "matmul.allow_tf32": false,
+   "cudnn.allow_tf32": true,
+   "float32_matmul_precision": "highest",
+   "cudnn.deterministic": false,
+   "cudnn.benchmark": false,
+   "deterministic_algorithms": false
+  },
+  "candidate_environment": {}
+ }
+}

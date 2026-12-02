@@ -1,0 +1,7 @@
+{
+  "environment": {
+    "TM_FAST_NCC": "1",
+    "TM_FAST_INORM": "1",
+    "TM_CHANNELS_LAST": "1"
+  }
+}

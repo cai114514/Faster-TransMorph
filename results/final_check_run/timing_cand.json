@@ -1,0 +1,65 @@
+{
+ "status": "ok",
+ "mode": "time",
+ "window_s": [
+  1.731385,
+  1.737212
+ ],
+ "dl_wait_s": [
+  0.004049,
+  0.004483
+ ],
+ "total_s": 3.468597,
+ "iterations_timed": 40,
+ "s_per_iteration": 0.086715,
+ "iter_s": [],
+ "dynamo_frames_before": 0,
+ "dynamo_frames_after": 0,
+ "recompiled_in_window": false,
+ "peak_memory_allocated_gib": 5.593,
+ "peak_memory_reserved_gib": 6.738,
+ "startup_to_first_iteration_s": 59.31,
+ "process_wall_s": 63.58,
+ "fingerprint": {
+  "dataset_name": "IXI",
+  "model_variant": "TransMorph",
+  "img_size": [
+   160,
+   192,
+   224
+  ],
+  "batch_size": 1,
+  "warmup": 10,
+  "window": 20,
+  "repeats": 2,
+  "mode": "time",
+  "gpu_name": "NVIDIA A800-SXM4-80GB",
+  "gpu_uuid": "c50fd348-3701-3869-c390-b788403206cf",
+  "torch": "2.8.0+cu128",
+  "cuda": "12.8",
+  "cudnn": 91002,
+  "python": "3.11.18",
+  "math_mode": {
+   "matmul.allow_tf32": false,
+   "cudnn.allow_tf32": true,
+   "float32_matmul_precision": "highest",
+   "cudnn.deterministic": false,
+   "cudnn.benchmark": false,
+   "deterministic_algorithms": false
+  },
+  "candidate_environment": {
+   "TM_BF16": "1",
+   "TM_CHANNELS_LAST": "1",
+   "TM_FAST_CONV3D": "1",
+   "TM_FAST_CONV3D_CUDA": "1",
+   "TM_FAST_DECODER_CUDA": "1",
+   "TM_FAST_GRAD3D": "1",
+   "TM_FAST_INORM": "1",
+   "TM_FAST_NCC": "1",
+   "TM_FAST_STN": "1",
+   "TM_FAST_SWIN": "1",
+   "TM_FAST_SWIN_V2": "1",
+   "TM_FAST_UPSAMPLE": "1"
+  }
+ }
+}

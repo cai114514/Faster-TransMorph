@@ -1,0 +1,6 @@
+{
+  "environment": {
+    "TM_FAST_NCC": "1",
+    "TM_FAST_INORM": "1"
+  }
+}

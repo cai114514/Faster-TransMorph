@@ -1,0 +1,110 @@
+{
+ "status": "UNAVAILABLE",
+ "final": false,
+ "n1": false,
+ "quick": false,
+ "skip_timing": false,
+ "tree": "/s3_1/s3_1/home/ZhangRunXun/rba/work/transmorph_formulation/accept_trees/unmodified",
+ "config": null,
+ "environment": {},
+ "correctness": {
+  "passed": null,
+  "stage": "benefit",
+  "verdict": "no_benefit",
+  "note": "not faster than reference: rejected without precision evaluation"
+ },
+ "performance": {
+  "mode": "vs_frozen",
+  "reference_s_per_iteration": 0.630986,
+  "candidate_s_per_iteration": 0.630711,
+  "reference_spread": 0.0005,
+  "frozen_reference_s_per_iteration": 0.630986,
+  "runs": {
+   "cand": {
+    "status": "ok",
+    "mode": "time",
+    "window_s": [
+     12.61499,
+     12.613469
+    ],
+    "dl_wait_s": [
+     0.005342,
+     0.004644
+    ],
+    "total_s": 25.228459,
+    "iterations_timed": 40,
+    "s_per_iteration": 0.630711,
+    "iter_s": [],
+    "dynamo_frames_before": 0,
+    "dynamo_frames_after": 0,
+    "recompiled_in_window": false,
+    "peak_memory_allocated_gib": 12.091,
+    "peak_memory_reserved_gib": 15.73,
+    "startup_to_first_iteration_s": 5.52,
+    "process_wall_s": 36.44,
+    "fingerprint": {
+     "dataset_name": "IXI",
+     "model_variant": "TransMorph",
+     "img_size": [
+      160,
+      192,
+      224
+     ],
+     "batch_size": 1,
+     "warmup": 10,
+     "window": 20,
+     "repeats": 2,
+     "mode": "time",
+     "gpu_name": "NVIDIA A800-SXM4-80GB",
+     "gpu_uuid": "6821a2b0-b447-c317-e803-8bfe85df709c",
+     "torch": "2.8.0+cu128",
+     "cuda": "12.8",
+     "cudnn": 91002,
+     "python": "3.11.18",
+     "math_mode": {
+      "matmul.allow_tf32": false,
+      "cudnn.allow_tf32": true,
+      "float32_matmul_precision": "highest",
+      "cudnn.deterministic": false,
+      "cudnn.benchmark": false,
+      "deterministic_algorithms": false
+     },
+     "candidate_environment": {}
+    },
+    "window_ratio": 1.0001,
+    "window_ratio_vs_frozen": 0.0003
+   }
+  },
+  "notes": [],
+  "benefit": {
+   "speedup": 1.0004,
+   "speedup_bar": 1.02,
+   "peak_memory_allocated_gib": 12.091,
+   "reference_peak_memory_allocated_gib": 12.092,
+   "passed": false
+  },
+  "measured_speedup": 1.0004
+ },
+ "source_digest": "4e894d7d0112ad078eccae757b020f012006619643f853b0eb18797cc5ae05c2",
+ "inputs": [
+  {
+   "phase": "start",
+   "ok": true,
+   "checked": 3,
+   "mismatches": []
+  },
+  {
+   "phase": "end",
+   "ok": true,
+   "checked": 3,
+   "mismatches": []
+  }
+ ],
+ "cost": {
+  "gpu_seconds": 39.19,
+  "gpu_hours": 0.0109,
+  "gpu_runs": 1
+ },
+ "evaluator_sha256": "8746f3f2efd14cac7ea09c28f5814daed367806edfa7927ca71a7a5aa4f70a15",
+ "finished": "2026-12-02T14:48:56"
+}

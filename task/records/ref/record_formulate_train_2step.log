@@ -1,0 +1,18 @@
+[numerics-phase] rank=0 case=train_2step phase=start t=0.75
+/s3_1/s3_1/home/ZhangRunXun/rba/assets/transmorph/env/lib/python3.11/site-packages/timm/models/layers/__init__.py:48: FutureWarning: Importing from timm.models.layers is deprecated, please import via timm.layers
+  warnings.warn(f"Importing from {__name__} is deprecated, please import via timm.layers", FutureWarning)
+/s3_1/s3_1/home/ZhangRunXun/rba/assets/transmorph/env/lib/python3.11/site-packages/torch/functional.py:554: UserWarning: torch.meshgrid: in an upcoming release, it will be required to pass the indexing argument. (Triggered internally at /pytorch/aten/src/ATen/native/TensorShape.cpp:4322.)
+  return _VF.meshgrid(tensors, **kwargs)  # type: ignore[attr-defined]
+[numerics-phase] rank=0 case=train_2step phase=built t=3.25
+/s3_1/s3_1/home/ZhangRunXun/rba/assets/transmorph/env/lib/python3.11/site-packages/torch/autograd/graph.py:829: UserWarning: grid_sampler_3d_backward_cuda does not have a deterministic implementation, but you set 'torch.use_deterministic_algorithms(True, warn_only=True)'. You can file an issue at https://github.com/pytorch/pytorch/issues to help us prioritize adding deterministic support for this operation. (Triggered internally at /pytorch/aten/src/ATen/Context.cpp:93.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+/s3_1/s3_1/home/ZhangRunXun/rba/assets/transmorph/env/lib/python3.11/site-packages/torch/autograd/graph.py:829: UserWarning: upsample_trilinear3d_backward_out_cuda does not have a deterministic implementation, but you set 'torch.use_deterministic_algorithms(True, warn_only=True)'. You can file an issue at https://github.com/pytorch/pytorch/issues to help us prioritize adding deterministic support for this operation. (Triggered internally at /pytorch/aten/src/ATen/Context.cpp:93.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+[numerics-phase] rank=0 case=train_2step phase=step0 t=4.14
+[numerics-phase] rank=0 case=train_2step phase=collected0 t=4.15
+[numerics-phase] rank=0 case=train_2step phase=fingerprinted0 t=5.07
+[numerics-phase] rank=0 case=train_2step phase=written0 t=5.11
+[numerics-phase] rank=0 case=train_2step phase=step1 t=5.57
+[numerics-phase] rank=0 case=train_2step phase=collected1 t=5.68
+[numerics-phase] rank=0 case=train_2step phase=fingerprinted1 t=6.39
+[numerics-phase] rank=0 case=train_2step phase=written1 t=6.43

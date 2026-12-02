@@ -1,0 +1,18 @@
+{
+ "inputs": {
+  "$ASSETS/data/IXI_unzip/IXI_data/atlas.pkl": {
+   "kind": "sha256",
+   "size": 55050453,
+   "sha256": "fc2044d58f0671e3260629b0a0b588b5ef60ea0a092c13881bfd081488b0fdde"
+  },
+  "$ASSETS/data/IXI_unzip/IXI_data/Train": {
+   "kind": "dir_manifest",
+   "sha256": "93163097aec28f046c16a49e4fd54c3e6646cbe72fbdb75dc63e03fcf3ead950"
+  },
+  "$ASSETS/data/IXI_unzip/IXI_data/Val": {
+   "kind": "dir_manifest",
+   "sha256": "204281355913c1fc6d24e4b9bfd9ddfad100dc98bdf5dfba6d0d8cf4bd6848eb"
+  }
+ },
+ "reference_commit": "6357a1d7fc44c36db9b1d1ccaa372409253142cf"
+}

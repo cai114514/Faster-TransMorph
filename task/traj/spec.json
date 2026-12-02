@@ -1,0 +1,33 @@
+{
+ "steps": 20,
+ "epoch_every": 5,
+ "max_epochs": 500,
+ "seeds": [101, 102, 103, 105, 106, 107],
+ "endpoints": [
+  {
+   "name": "step_delta_top998_step0",
+   "loss": "step_delta_top998",
+   "steps": [0, 1]
+  },
+  {
+   "name": "loss_early",
+   "loss": "loss",
+   "steps": [2, 12]
+  },
+  {
+   "name": "loss_late",
+   "loss": "loss",
+   "steps": [8, 20]
+  },
+  {
+   "name": "step_delta_norm_late",
+   "loss": "step_delta_norm",
+   "steps": [10, 20]
+  },
+  {
+   "name": "param_shift_late",
+   "loss": "param_shift",
+   "steps": [15, 20]
+  }
+ ]
+}

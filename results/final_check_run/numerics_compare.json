@@ -1,0 +1,89 @@
+{
+ "status": "PASS",
+ "thresholds_sha256": "c7d4cf7f1f009fe2644d01f6bc9bc8b3d7d8c208539aede041fd7f36d909f95b",
+ "errors": [],
+ "exact_failures": [],
+ "violations": [],
+ "arbitration": [],
+ "unresolved": [],
+ "excluded": {},
+ "dtype_changes": [],
+ "precision_mode_changes": [],
+ "checked": 1884,
+ "bitwise_identical": 416,
+ "closest": [
+  {
+   "ratio": 0.49200580844750297,
+   "where": "train_2step r0 s0",
+   "tensor": "loss/loss",
+   "rel_err": 0.024840130436758884,
+   "gate": 0.05048747394901808
+  },
+  {
+   "ratio": 0.35184711296121085,
+   "where": "train_2step r0 s1",
+   "tensor": "delta/adam#1/network.transformer.layers.0.blocks.0.mlp.fc2.bias",
+   "rel_err": 1.4717640049048486,
+   "gate": 4.182964562415217
+  },
+  {
+   "ratio": 0.34864179702539555,
+   "where": "train_2step r0 s1",
+   "tensor": "optim/adam/network.transformer.layers.0.blocks.0.norm1.bias/exp_avg",
+   "rel_err": 1.2409029767387885,
+   "gate": 3.559249026726418
+  },
+  {
+   "ratio": 0.34858343948990084,
+   "where": "train_2step r0 s1",
+   "tensor": "grad/adam#1/network.transformer.layers.0.blocks.0.norm1.bias",
+   "rel_err": 1.2537180855659489,
+   "gate": 3.5966082823687087
+  },
+  {
+   "ratio": 0.3472391908945969,
+   "where": "train_2step r0 s1",
+   "tensor": "delta/adam#1/network.transformer.layers.0.blocks.0.attn.proj.bias",
+   "rel_err": 1.4523733676142447,
+   "gate": 4.182630894492283
+  },
+  {
+   "ratio": 0.34672880713722626,
+   "where": "train_2step r0 s1",
+   "tensor": "delta/adam#1/network.transformer.layers.1.blocks.0.norm1.bias",
+   "rel_err": 1.3933366913157736,
+   "gate": 4.018520130530508
+  },
+  {
+   "ratio": 0.3465758144773777,
+   "where": "train_2step r0 s1",
+   "tensor": "delta/adam#1/network.transformer.layers.0.blocks.0.norm1.bias",
+   "rel_err": 1.5008872108452043,
+   "gate": 4.330617279536605
+  },
+  {
+   "ratio": 0.34652742861581703,
+   "where": "train_2step r0 s1",
+   "tensor": "delta/adam#1/network.transformer.layers.1.blocks.1.attn.proj.bias",
+   "rel_err": 1.3614506060569163,
+   "gate": 3.92883937498151
+  },
+  {
+   "ratio": 0.3441739034291605,
+   "where": "train_2step r0 s1",
+   "tensor": "delta/adam#1/network.transformer.layers.2.blocks.3.norm2.bias",
+   "rel_err": 1.3598138331945229,
+   "gate": 3.9509498531006617
+  },
+  {
+   "ratio": 0.3439864655287177,
+   "where": "train_2step r0 s1",
+   "tensor": "delta/adam#1/network.transformer.layers.0.blocks.1.attn.qkv.weight",
+   "rel_err": 1.4167929630008869,
+   "gate": 4.118746244342006
+  }
+ ],
+ "traced_only_cases": [],
+ "bitwise_trusted": true,
+ "measured_tier": "N1"
+}

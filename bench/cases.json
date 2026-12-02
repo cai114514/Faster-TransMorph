@@ -1,0 +1,10 @@
+[
+ {
+  "name": "train_2step",
+  "seed": 100,
+  "steps": 2,
+  "phase": "train",
+  "start_epoch": 0,
+  "max_epochs": 500
+ }
+]

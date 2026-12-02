@@ -1,0 +1,52 @@
+{
+ "status": "ok",
+ "mode": "time",
+ "window_s": [
+  12.620859,
+  12.622548
+ ],
+ "dl_wait_s": [
+  0.004741,
+  0.004637
+ ],
+ "total_s": 25.243407,
+ "iterations_timed": 40,
+ "s_per_iteration": 0.631085,
+ "iter_s": [],
+ "dynamo_frames_before": 0,
+ "dynamo_frames_after": 0,
+ "recompiled_in_window": false,
+ "peak_memory_allocated_gib": 12.091,
+ "peak_memory_reserved_gib": 15.73,
+ "startup_to_first_iteration_s": 27.01,
+ "process_wall_s": 57.93,
+ "fingerprint": {
+  "dataset_name": "IXI",
+  "model_variant": "TransMorph",
+  "img_size": [
+   160,
+   192,
+   224
+  ],
+  "batch_size": 1,
+  "warmup": 10,
+  "window": 20,
+  "repeats": 2,
+  "mode": "time",
+  "gpu_name": "NVIDIA A800-SXM4-80GB",
+  "gpu_uuid": "c50fd348-3701-3869-c390-b788403206cf",
+  "torch": "2.8.0+cu128",
+  "cuda": "12.8",
+  "cudnn": 91002,
+  "python": "3.11.18",
+  "math_mode": {
+   "matmul.allow_tf32": false,
+   "cudnn.allow_tf32": true,
+   "float32_matmul_precision": "highest",
+   "cudnn.deterministic": false,
+   "cudnn.benchmark": false,
+   "deterministic_algorithms": false
+  },
+  "candidate_environment": {}
+ }
+}

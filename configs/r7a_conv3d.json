@@ -1,0 +1,13 @@
+{
+  "environment": {
+    "TM_FAST_NCC": "1",
+    "TM_FAST_INORM": "1",
+    "TM_BF16": "1",
+    "TM_FAST_UPSAMPLE": "1",
+    "TM_CHANNELS_LAST": "1",
+    "TM_FAST_STN": "1",
+    "TM_FAST_GRAD3D": "1",
+    "TM_FAST_SWIN": "1",
+    "TM_FAST_CONV3D": "1"
+  }
+}

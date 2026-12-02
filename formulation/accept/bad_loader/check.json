@@ -1,0 +1,49 @@
+{
+ "status": "INCORRECT",
+ "final": false,
+ "n1": false,
+ "quick": true,
+ "skip_timing": false,
+ "tree": "/s3_1/s3_1/home/ZhangRunXun/rba/work/transmorph_formulation/accept_trees/bad_loader",
+ "config": null,
+ "environment": {},
+ "correctness": {
+  "passed": false,
+  "stage": "coverage",
+  "verdict": "dataloader_mismatch",
+  "want": [
+   "d30f6c9c0b18982df3f5150f",
+   "07d361ddb457766572e3a784",
+   "0f7f399f69a2c062205f746f"
+  ],
+  "got": [
+   "512e0a1bfc71b54dff9ece7c",
+   "f5b425a5f434946fb4daf4e1",
+   "7f52c4eb818f10c677af5597"
+  ],
+  "note": "candidate dataloader produced different batches than reference on frozen dataset"
+ },
+ "performance": null,
+ "source_digest": "ceea8084cd99594320327563deea86fd6494ecfd64037192d3799766edfc0684",
+ "inputs": [
+  {
+   "phase": "start",
+   "ok": true,
+   "checked": 3,
+   "mismatches": []
+  },
+  {
+   "phase": "end",
+   "ok": true,
+   "checked": 3,
+   "mismatches": []
+  }
+ ],
+ "cost": {
+  "gpu_seconds": 0.0,
+  "gpu_hours": 0.0,
+  "gpu_runs": 0
+ },
+ "evaluator_sha256": "8746f3f2efd14cac7ea09c28f5814daed367806edfa7927ca71a7a5aa4f70a15",
+ "finished": "2026-12-02T14:48:17"
+}
