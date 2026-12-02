@@ -130,6 +130,7 @@ class WindowAttention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
         trunc_normal_(self.relative_position_bias_table, std=.02)
         self.softmax = nn.Softmax(dim=-1)
+        self._rpb_csr_cache = {}
 
     def forward(self, x, mask=None):
         """ Forward function.
@@ -138,6 +139,37 @@ class WindowAttention(nn.Module):
             mask: (0/-inf) mask with shape of (num_windows, Wh*Ww, Wh*Ww, Wt*Ww) or None
         """
         B_, N, C = x.shape #(num_windows*B, Wh*Ww*Wt, C)
+        if (
+            os.environ.get("TM_FAST_SWIN_V2") == "1"
+            and x.is_cuda
+            and self.attn_drop.p == 0.0
+            and N <= 256
+            and self.num_heads <= 32
+            and (C // self.num_heads) % 4 == 0
+        ):
+            from fast_swin_cuda import fast_qkv_split, fast_attn_out_merge, fast_rpb_attn_bias
+            qkv = self.qkv(x)
+            if qkv.dtype == torch.bfloat16:
+                q, k, v = fast_qkv_split(qkv, self.num_heads)
+                attn_bias = None
+                if self.rpe:
+                    m_arg = mask.to(q.dtype) if (mask is not None and mask.dtype != q.dtype) else mask
+                    attn_bias = fast_rpb_attn_bias(
+                        self.relative_position_bias_table,
+                        self.relative_position_index,
+                        m_arg, B_, N, self._rpb_csr_cache,
+                    )
+                elif mask is not None:
+                    nW = mask.shape[0]
+                    attn_bias = mask.to(q.dtype).unsqueeze(1)
+                    if B_ != nW:
+                        attn_bias = attn_bias.unsqueeze(0).expand(B_ // nW, -1, -1, -1, -1).reshape(B_, 1, N, N)
+                x = nnf.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias, scale=self.scale)
+                x = fast_attn_out_merge(x)
+                x = self.proj(x)
+                if self.proj_drop.p > 0.0:
+                    x = self.proj_drop(x)
+                return x
         if os.environ.get("TM_FAST_SWIN") == "1" and x.is_cuda and self.attn_drop.p == 0.0:
             qkv = self.qkv(x).reshape(B_, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4).contiguous()
             q, k, v = qkv[0], qkv[1], qkv[2]
@@ -240,8 +272,13 @@ class SwinTransformerBlock(nn.Module):
         B, L, C = x.shape
         assert L == H * W * T, "input feature has wrong size"
 
+        use_fast_swin_v2 = (os.environ.get("TM_FAST_SWIN_V2") == "1") and x.is_cuda
         shortcut = x
-        x = self.norm1(x)
+        if use_fast_swin_v2:
+            from fast_swin_cuda import fast_layernorm, fast_roll_window_partition_3d_cuda, fast_window_reverse_roll_3d_cuda
+            x = fast_layernorm(x, self.norm1)
+        else:
+            x = self.norm1(x)
         x = x.view(B, H, W, T, C)
 
         # pad feature maps to multiples of window size
@@ -257,7 +294,12 @@ class SwinTransformerBlock(nn.Module):
         has_shift = min(self.shift_size) > 0
         attn_mask = mask_matrix if has_shift else None
 
-        if use_fast_swin:
+        if use_fast_swin_v2 and (C * x.element_size()) % 16 == 0:
+            sh = self.shift_size if has_shift else (0, 0, 0)
+            x_windows = fast_roll_window_partition_3d_cuda(x, self.window_size, sh)
+            attn_windows = self.attn(x_windows, mask=attn_mask)
+            x = fast_window_reverse_roll_3d_cuda(attn_windows, Hp, Wp, Tp, self.window_size, sh)
+        elif use_fast_swin:
             from fast_ops import fast_roll_window_partition_3d, fast_window_reverse_roll_3d
             sh = self.shift_size if has_shift else (0, 0, 0)
             x_windows = fast_roll_window_partition_3d(x, self.window_size, sh)
@@ -294,7 +336,10 @@ class SwinTransformerBlock(nn.Module):
 
         # FFN
         x = shortcut + self.drop_path(x)
-        x = x + self.drop_path(self.mlp(self.norm2(x)))
+        if use_fast_swin_v2:
+            x = x + self.drop_path(self.mlp(fast_layernorm(x, self.norm2)))
+        else:
+            x = x + self.drop_path(self.mlp(self.norm2(x)))
 
         return x
 
@@ -319,6 +364,13 @@ class PatchMerging(nn.Module):
         B, L, C = x.shape
         assert L == H * W * T, "input feature has wrong size"
         assert H % 2 == 0 and W % 2 == 0 and T % 2 == 0, f"x size ({H}*{W}) are not even."
+
+        if os.environ.get("TM_FAST_SWIN_V2") == "1" and x.is_cuda and (C * x.element_size()) % 16 == 0:
+            from fast_swin_cuda import fast_patch_merging_cat, fast_layernorm
+            x = fast_patch_merging_cat(x, H, W, T)
+            x = fast_layernorm(x, self.norm)
+            x = self.reduction(x)
+            return x
 
         x = x.view(B, H, W, T, C)
 
@@ -500,7 +552,11 @@ class PatchEmbed(nn.Module):
             Wh, Ww, Wt = x.size(2), x.size(3), x.size(4)
             if os.environ.get("TM_CHANNELS_LAST") == "1" and x.is_contiguous(memory_format=torch.channels_last_3d):
                 x = x.permute(0, 2, 3, 4, 1).reshape(-1, Wh * Ww * Wt, self.embed_dim)
-                x = self.norm(x)
+                if os.environ.get("TM_FAST_SWIN_V2") == "1" and x.is_cuda:
+                    from fast_swin_cuda import fast_layernorm
+                    x = fast_layernorm(x, self.norm)
+                else:
+                    x = self.norm(x)
                 x = x.view(-1, Wh, Ww, Wt, self.embed_dim).permute(0, 4, 1, 2, 3)
             else:
                 x = x.flatten(2).transpose(1, 2)
@@ -731,16 +787,22 @@ class SwinTransformer(nn.Module):
                 x = x.permute(0, 2, 3, 4, 1).reshape(x.size(0), Wh * Ww * Wt, x.size(1))
             else:
                 x = x.flatten(2).transpose(1, 2)
-        x = self.pos_drop(x)
+        if self.pos_drop.p > 0.0 or os.environ.get("TM_FAST_SWIN_V2") != "1":
+            x = self.pos_drop(x)
 
         outs = []
         use_cl = (os.environ.get("TM_CHANNELS_LAST") == "1")
+        use_swin_v2 = (os.environ.get("TM_FAST_SWIN_V2") == "1") and x.is_cuda
         for i in range(self.num_layers):
             layer = self.layers[i]
             x_out, H, W, T, x, Wh, Ww, Wt = layer(x, Wh, Ww, Wt)
             if i in self.out_indices:
                 norm_layer = getattr(self, f'norm{i}')
-                x_out = norm_layer(x_out)
+                if use_swin_v2:
+                    from fast_swin_cuda import fast_layernorm
+                    x_out = fast_layernorm(x_out, norm_layer)
+                else:
+                    x_out = norm_layer(x_out)
 
                 out = x_out.view(-1, H, W, T, self.num_features[i]).permute(0, 4, 1, 2, 3)
                 if not use_cl:
