@@ -785,7 +785,15 @@ class Conv3dReLU(nn.Sequential):
     def forward(self, x):
         if self._can_fuse_inorm_lrelu and os.environ.get("TM_FAST_INORM") == "1" and x.is_cuda:
             from fast_ops import fast_instancenorm3d_leaky_relu
-            x = self[0](x)
+            conv = self[0]
+            y = None
+            if (
+                (os.environ.get("TM_FAST_CONV3D") == "1" or os.environ.get("TM_FAST_CONV3D_CUDA") == "1")
+                and conv.kernel_size == (3, 3, 3) and conv.stride == (1, 1, 1) and conv.padding == (1, 1, 1)
+            ):
+                from fast_conv3d import fast_conv3d_3x3x3
+                y = fast_conv3d_3x3x3(x, conv.weight, conv.bias)
+            x = y if y is not None else conv(x)
             return fast_instancenorm3d_leaky_relu(x, self._inorm_eps, self._lrelu_slope)
         return super(Conv3dReLU, self).forward(x)
 
@@ -835,6 +843,16 @@ class RegistrationHead(nn.Sequential):
         conv3d.weight = nn.Parameter(Normal(0, 1e-5).sample(conv3d.weight.shape))
         conv3d.bias = nn.Parameter(torch.zeros(conv3d.bias.shape))
         super().__init__(conv3d)
+
+    def forward(self, x):
+        if os.environ.get("TM_FAST_CONV3D_CUDA") == "1" and x.is_cuda:
+            conv = self[0]
+            if conv.kernel_size == (3, 3, 3) and conv.stride == (1, 1, 1) and conv.padding == (1, 1, 1):
+                from fast_conv3d import fast_conv3d_3x3x3
+                y = fast_conv3d_3x3x3(x, conv.weight, conv.bias)
+                if y is not None:
+                    return y
+        return super(RegistrationHead, self).forward(x)
 
 class SpatialTransformer(nn.Module):
     """
