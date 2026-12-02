@@ -185,6 +185,11 @@ class Grad3d(torch.nn.Module):
         self.loss_mult = loss_mult
 
     def forward(self, y_pred, y_true):
+        if self.penalty == 'l2' and os.environ.get("TM_FAST_GRAD3D") == "1" and y_pred.is_cuda:
+            from fast_ops import fast_grad3d_l2
+            fast_out = fast_grad3d_l2(y_pred, self.loss_mult)
+            if fast_out is not None:
+                return fast_out
         dy = torch.abs(y_pred[:, :, 1:, :, :] - y_pred[:, :, :-1, :, :])
         dx = torch.abs(y_pred[:, :, :, 1:, :] - y_pred[:, :, :, :-1, :])
         dz = torch.abs(y_pred[:, :, :, :, 1:] - y_pred[:, :, :, :, :-1])

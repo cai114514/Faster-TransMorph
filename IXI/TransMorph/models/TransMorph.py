@@ -815,6 +815,10 @@ class SpatialTransformer(nn.Module):
         self.register_buffer('grid', grid)
 
     def forward(self, src, flow):
+        if os.environ.get("TM_FAST_STN") == "1" and flow.is_cuda and flow.ndim == 5 and flow.shape[1] == 3:
+            from fast_ops import fast_stn_grid_3d
+            new_locs = fast_stn_grid_3d(flow)
+            return nnf.grid_sample(src, new_locs, align_corners=True, mode=self.mode)
         # new locations
         new_locs = self.grid + flow
         shape = flow.shape[2:]
@@ -917,7 +921,7 @@ class TransMorph(nn.Module):
             flow = self.reg_head(x)
         if use_bf16:
             flow = flow.float()
-        if use_cl:
+        if use_cl and not (os.environ.get("TM_FAST_STN") == "1" and os.environ.get("TM_FAST_GRAD3D") == "1"):
             flow = flow.contiguous()
         out = self.spatial_trans(source, flow)
         return out, flow

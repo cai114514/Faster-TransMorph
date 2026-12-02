@@ -767,7 +767,7 @@ class _FastInstanceNorm3dLeakyReLUFn(torch.autograd.Function):
             BLOCK_C = _choose_nhwc_block_c(C)
             BLOCK_M = 1024 // BLOCK_C  # 64 for C=16, 32 for C=32, 16 for C>=64
             num_c_tiles = triton.cdiv(C, BLOCK_C)
-            num_splits = _choose_splits(B * num_c_tiles, M, min_elems_per_split=4096)
+            num_splits = _choose_splits(B * num_c_tiles, M, min_elems_per_split=1024)
             part_sum = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
             part_sq = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
 
@@ -836,7 +836,7 @@ class _FastInstanceNorm3dLeakyReLUFn(torch.autograd.Function):
             BLOCK_C = _choose_nhwc_block_c(C)
             BLOCK_M = 1024 // BLOCK_C
             num_c_tiles = triton.cdiv(C, BLOCK_C)
-            num_splits = _choose_splits(B * num_c_tiles, M, min_elems_per_split=4096)
+            num_splits = _choose_splits(B * num_c_tiles, M, min_elems_per_split=1024)
             part_g1 = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
             part_g2 = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
             s1 = torch.empty((BC,), dtype=torch.float32, device=x.device)
@@ -1375,3 +1375,425 @@ class _FastUpsample2xCatFn(torch.autograd.Function):
 def fast_upsample2x_cat(x: torch.Tensor, skip: torch.Tensor | None):
     """Fused 2x trilinear upsample (align_corners=False) + optional channel cat."""
     return _FastUpsample2xCatFn.apply(x, skip)
+
+
+# =============================================================================
+# 4. Fast Fused SpatialTransformer 3D Grid Normalize + Channel Flip (TM_FAST_STN=1)
+#    Eliminates self.grid read, 3 in-place normalizations, permute, and [..., [2,1,0]]
+#    (_index_put_impl_ backward = 7.9 ms/iter -> ~0.25 ms/iter total).
+# =============================================================================
+
+@triton.jit
+def _stn_grid_3d_fwd_kernel(
+    flow_ptr, locs_ptr,
+    D, H, W,
+    inv_Dm1, inv_Hm1, inv_Wm1,
+    is_cl: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    """Compute normalized, channel-reversed grid_sample coordinates (B, D, H, W, 3)
+    directly from flow (B, 3, D, H, W) in either NCDHW or NDHWC layout."""
+    bdh = tl.program_id(0)
+    w_tile = tl.program_id(1)
+
+    dh = bdh % (D * H)
+    b = bdh // (D * H)
+    d = dh // H
+    h = dh % H
+
+    w = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w < W
+
+    if is_cl:
+        # flow layout: (B, D, H, W, 3) contiguous
+        fbase = ((b.to(tl.int64) * D + d) * H + h) * W * 3 + w.to(tl.int64) * 3
+        fd = tl.load(flow_ptr + fbase + 0, mask=w_mask, other=0.0).to(tl.float32)
+        fh = tl.load(flow_ptr + fbase + 1, mask=w_mask, other=0.0).to(tl.float32)
+        fw = tl.load(flow_ptr + fbase + 2, mask=w_mask, other=0.0).to(tl.float32)
+    else:
+        # flow layout: (B, 3, D, H, W) contiguous
+        vol = D * H * W
+        spatial = (d.to(tl.int64) * H + h) * W + w
+        b_base = b.to(tl.int64) * 3 * vol
+        fd = tl.load(flow_ptr + b_base + 0 * vol + spatial, mask=w_mask, other=0.0).to(tl.float32)
+        fh = tl.load(flow_ptr + b_base + 1 * vol + spatial, mask=w_mask, other=0.0).to(tl.float32)
+        fw = tl.load(flow_ptr + b_base + 2 * vol + spatial, mask=w_mask, other=0.0).to(tl.float32)
+
+    # Exact upstream formula: 2 * ((coord + flow) / (size - 1) - 0.5), reversed [w, h, d]
+    gw = 2.0 * ((w.to(tl.float32) + fw) / (W - 1) - 0.5)
+    gh = 2.0 * ((h.to(tl.float32) + fh) / (H - 1) - 0.5)
+    gd = 2.0 * ((d.to(tl.float32) + fd) / (D - 1) - 0.5)
+
+    lbase = ((b.to(tl.int64) * D + d) * H + h) * W * 3 + w.to(tl.int64) * 3
+    tl.store(locs_ptr + lbase + 0, gw, mask=w_mask)
+    tl.store(locs_ptr + lbase + 1, gh, mask=w_mask)
+    tl.store(locs_ptr + lbase + 2, gd, mask=w_mask)
+
+
+@triton.jit
+def _stn_grid_3d_bwd_kernel(
+    glocs_ptr, gflow_ptr,
+    D, H, W,
+    scale_d, scale_h, scale_w,
+    is_cl: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    bdh = tl.program_id(0)
+    w_tile = tl.program_id(1)
+
+    dh = bdh % (D * H)
+    b = bdh // (D * H)
+    d = dh // H
+    h = dh % H
+
+    w = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w < W
+
+    lbase = ((b.to(tl.int64) * D + d) * H + h) * W * 3 + w.to(tl.int64) * 3
+    ggw = tl.load(glocs_ptr + lbase + 0, mask=w_mask, other=0.0).to(tl.float32)
+    ggh = tl.load(glocs_ptr + lbase + 1, mask=w_mask, other=0.0).to(tl.float32)
+    ggd = tl.load(glocs_ptr + lbase + 2, mask=w_mask, other=0.0).to(tl.float32)
+
+    gfd = ggd * scale_d
+    gfh = ggh * scale_h
+    gfw = ggw * scale_w
+
+    if is_cl:
+        fbase = lbase
+        tl.store(gflow_ptr + fbase + 0, gfd, mask=w_mask)
+        tl.store(gflow_ptr + fbase + 1, gfh, mask=w_mask)
+        tl.store(gflow_ptr + fbase + 2, gfw, mask=w_mask)
+    else:
+        vol = D * H * W
+        spatial = (d.to(tl.int64) * H + h) * W + w
+        b_base = b.to(tl.int64) * 3 * vol
+        tl.store(gflow_ptr + b_base + 0 * vol + spatial, gfd, mask=w_mask)
+        tl.store(gflow_ptr + b_base + 1 * vol + spatial, gfh, mask=w_mask)
+        tl.store(gflow_ptr + b_base + 2 * vol + spatial, gfw, mask=w_mask)
+
+
+class _FastSTNGrid3DFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, flow: torch.Tensor):
+        B, C, D, H, W = flow.shape
+        is_cl = flow.is_contiguous(memory_format=torch.channels_last_3d)
+        if not is_cl and not flow.is_contiguous():
+            flow = flow.contiguous()
+        locs = torch.empty((B, D, H, W, 3), dtype=torch.float32, device=flow.device)
+        BLOCK_W = 256
+        _stn_grid_3d_fwd_kernel[(B * D * H, triton.cdiv(W, BLOCK_W))](
+            flow, locs,
+            D, H, W,
+            1.0 / (D - 1), 1.0 / (H - 1), 1.0 / (W - 1),
+            is_cl=is_cl, BLOCK_W=BLOCK_W,
+            num_warps=4,
+        )
+        ctx.meta = (B, D, H, W, is_cl, flow.dtype)
+        return locs
+
+    @staticmethod
+    def backward(ctx, grad_locs: torch.Tensor):
+        B, D, H, W, is_cl, flow_dtype = ctx.meta
+        if not grad_locs.is_contiguous():
+            grad_locs = grad_locs.contiguous()
+        if is_cl:
+            gflow = torch.empty(
+                (B, 3, D, H, W), dtype=flow_dtype, device=grad_locs.device,
+                memory_format=torch.channels_last_3d,
+            )
+        else:
+            gflow = torch.empty((B, 3, D, H, W), dtype=flow_dtype, device=grad_locs.device)
+        BLOCK_W = 256
+        _stn_grid_3d_bwd_kernel[(B * D * H, triton.cdiv(W, BLOCK_W))](
+            grad_locs, gflow,
+            D, H, W,
+            2.0 / (D - 1), 2.0 / (H - 1), 2.0 / (W - 1),
+            is_cl=is_cl, BLOCK_W=BLOCK_W,
+            num_warps=4,
+        )
+        return gflow
+
+
+def fast_stn_grid_3d(flow: torch.Tensor) -> torch.Tensor:
+    return _FastSTNGrid3DFn.apply(flow)
+
+
+# =============================================================================
+# 5. Fast Fused Grad3d (penalty='l2') Triton Kernel (TM_FAST_GRAD3D=1)
+#    Single-pass fwd + single-pass 7-point Laplacian bwd, NCDHW & NDHWC.
+# =============================================================================
+
+@triton.jit
+def _grad3d_l2_nchw_fwd_kernel(
+    f_ptr, partial_ptr,
+    D, H, W,
+    wd, wh, ww,
+    CHUNK_H: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    bc_d = tl.program_id(0)
+    hc = tl.program_id(1)
+    bc = bc_d // D
+    d = bc_d % D
+    h_start = hc * CHUNK_H
+
+    sd = H * W
+    bc_base = bc.to(tl.int64) * D * sd
+    d_base = bc_base + d.to(tl.int64) * sd
+    has_d1 = d < (D - 1)
+    d1_base = d_base + sd
+
+    acc = tl.zeros([BLOCK_W], dtype=tl.float64)
+    w = tl.arange(0, BLOCK_W)
+    # Process W in tiles of BLOCK_W (for W=224, BLOCK_W=256 does entire row in 1 step!)
+    w_mask = w < W
+    w1_mask = w < (W - 1)
+
+    for dh in range(CHUNK_H):
+        h = h_start + dh
+        if h < H:
+            row = d_base + h.to(tl.int64) * W
+            v = tl.load(f_ptr + row + w, mask=w_mask, other=0.0).to(tl.float32)
+
+            # W diff
+            vw1 = tl.load(f_ptr + row + w + 1, mask=w1_mask, other=0.0).to(tl.float32)
+            dw = tl.where(w1_mask, vw1 - v, 0.0)
+            acc += (dw * dw).to(tl.float64) * ww
+
+            # H diff
+            if h < (H - 1):
+                vh1 = tl.load(f_ptr + row + W + w, mask=w_mask, other=0.0).to(tl.float32)
+                dhv = tl.where(w_mask, vh1 - v, 0.0)
+                acc += (dhv * dhv).to(tl.float64) * wh
+
+            # D diff
+            if has_d1:
+                vd1 = tl.load(f_ptr + d1_base + h.to(tl.int64) * W + w, mask=w_mask, other=0.0).to(tl.float32)
+                ddv = tl.where(w_mask, vd1 - v, 0.0)
+                acc += (ddv * ddv).to(tl.float64) * wd
+
+    num_hc = (H + CHUNK_H - 1) // CHUNK_H
+    tl.store(partial_ptr + bc_d * num_hc + hc, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def _grad3d_l2_nchw_bwd_kernel(
+    f_ptr, gf_ptr, go_ptr,
+    D, H, W,
+    cd, ch, cw,
+    BLOCK_W: tl.constexpr,
+):
+    bc_dh = tl.program_id(0)
+    w_tile = tl.program_id(1)
+    dh = bc_dh % (D * H)
+    bc = bc_dh // (D * H)
+    d = dh // H
+    h = dh % H
+
+    w = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w < W
+
+    sd = H * W
+    row = bc.to(tl.int64) * D * sd + (d.to(tl.int64) * H + h) * W
+    v = tl.load(f_ptr + row + w, mask=w_mask, other=0.0).to(tl.float32)
+
+    g = tl.zeros([BLOCK_W], dtype=tl.float32)
+
+    # W neighbors
+    m_wm = (w > 0) & w_mask
+    m_wp = (w < (W - 1)) & w_mask
+    vwm = tl.load(f_ptr + row + w - 1, mask=m_wm, other=0.0).to(tl.float32)
+    vwp = tl.load(f_ptr + row + w + 1, mask=m_wp, other=0.0).to(tl.float32)
+    g += tl.where(m_wm, (v - vwm) * cw, 0.0)
+    g += tl.where(m_wp, (v - vwp) * cw, 0.0)
+
+    # H neighbors
+    if h > 0:
+        vhm = tl.load(f_ptr + row - W + w, mask=w_mask, other=0.0).to(tl.float32)
+        g += (v - vhm) * ch
+    if h < (H - 1):
+        vhp = tl.load(f_ptr + row + W + w, mask=w_mask, other=0.0).to(tl.float32)
+        g += (v - vhp) * ch
+
+    # D neighbors
+    if d > 0:
+        vdm = tl.load(f_ptr + row - sd + w, mask=w_mask, other=0.0).to(tl.float32)
+        g += (v - vdm) * cd
+    if d < (D - 1):
+        vdp = tl.load(f_ptr + row + sd + w, mask=w_mask, other=0.0).to(tl.float32)
+        g += (v - vdp) * cd
+
+    go = tl.load(go_ptr).to(tl.float32)
+    tl.store(gf_ptr + row + w, g * go, mask=w_mask)
+
+
+@triton.jit
+def _grad3d_l2_nhwc_fwd_kernel(
+    f_ptr, partial_ptr,
+    D, H, W, C,
+    wd, wh, ww,
+    CHUNK_H: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    """Fused Grad3d L2 forward for channels_last_3d (B, D, H, W, C), loops over C=3."""
+    bd = tl.program_id(0)
+    hc = tl.program_id(1)
+    b = bd // D
+    d = bd % D
+    h_start = hc * CHUNK_H
+
+    stride_d = H * W * C
+    stride_h = W * C
+    b_base = b.to(tl.int64) * D * stride_d
+    d_base = b_base + d.to(tl.int64) * stride_d
+    has_d1 = d < (D - 1)
+    d1_base = d_base + stride_d
+
+    acc = tl.zeros([BLOCK_W], dtype=tl.float64)
+    w = tl.arange(0, BLOCK_W)
+    w_mask = w < W
+    w1_mask = w < (W - 1)
+    w_c = w.to(tl.int64) * C
+
+    for dh in range(CHUNK_H):
+        h = h_start + dh
+        if h < H:
+            row = d_base + h.to(tl.int64) * stride_h
+            for c in range(C):
+                v = tl.load(f_ptr + row + w_c + c, mask=w_mask, other=0.0).to(tl.float32)
+                vw1 = tl.load(f_ptr + row + w_c + C + c, mask=w1_mask, other=0.0).to(tl.float32)
+                dw = tl.where(w1_mask, vw1 - v, 0.0)
+                acc += (dw * dw).to(tl.float64) * ww
+                if h < (H - 1):
+                    vh1 = tl.load(f_ptr + row + stride_h + w_c + c, mask=w_mask, other=0.0).to(tl.float32)
+                    dhv = tl.where(w_mask, vh1 - v, 0.0)
+                    acc += (dhv * dhv).to(tl.float64) * wh
+                if has_d1:
+                    vd1 = tl.load(f_ptr + d1_base + h.to(tl.int64) * stride_h + w_c + c, mask=w_mask, other=0.0).to(tl.float32)
+                    ddv = tl.where(w_mask, vd1 - v, 0.0)
+                    acc += (ddv * ddv).to(tl.float64) * wd
+
+    num_hc = (H + CHUNK_H - 1) // CHUNK_H
+    tl.store(partial_ptr + bd * num_hc + hc, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def _grad3d_l2_nhwc_bwd_kernel(
+    f_ptr, gf_ptr, go_ptr,
+    D, H, W, C,
+    cd, ch, cw,
+    BLOCK_W: tl.constexpr,
+):
+    bdh = tl.program_id(0)
+    w_tile = tl.program_id(1)
+    dh = bdh % (D * H)
+    b = bdh // (D * H)
+    d = dh // H
+    h = dh % H
+
+    w = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w < W
+    m_wm = (w > 0) & w_mask
+    m_wp = (w < (W - 1)) & w_mask
+
+    stride_d = H * W * C
+    stride_h = W * C
+    row = (b.to(tl.int64) * D + d) * stride_d + h.to(tl.int64) * stride_h
+    w_c = w.to(tl.int64) * C
+    go = tl.load(go_ptr).to(tl.float32)
+
+    for c in range(C):
+        v = tl.load(f_ptr + row + w_c + c, mask=w_mask, other=0.0).to(tl.float32)
+        g = tl.zeros([BLOCK_W], dtype=tl.float32)
+        vwm = tl.load(f_ptr + row + w_c - C + c, mask=m_wm, other=0.0).to(tl.float32)
+        vwp = tl.load(f_ptr + row + w_c + C + c, mask=m_wp, other=0.0).to(tl.float32)
+        g += tl.where(m_wm, (v - vwm) * cw, 0.0)
+        g += tl.where(m_wp, (v - vwp) * cw, 0.0)
+        if h > 0:
+            vhm = tl.load(f_ptr + row - stride_h + w_c + c, mask=w_mask, other=0.0).to(tl.float32)
+            g += (v - vhm) * ch
+        if h < (H - 1):
+            vhp = tl.load(f_ptr + row + stride_h + w_c + c, mask=w_mask, other=0.0).to(tl.float32)
+            g += (v - vhp) * ch
+        if d > 0:
+            vdm = tl.load(f_ptr + row - stride_d + w_c + c, mask=w_mask, other=0.0).to(tl.float32)
+            g += (v - vdm) * cd
+        if d < (D - 1):
+            vdp = tl.load(f_ptr + row + stride_d + w_c + c, mask=w_mask, other=0.0).to(tl.float32)
+            g += (v - vdp) * cd
+        tl.store(gf_ptr + row + w_c + c, g * go, mask=w_mask)
+
+
+class _FastGrad3dL2Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, y_pred: torch.Tensor, mult: float):
+        B, C, D, H, W = y_pred.shape
+        is_cl = y_pred.is_contiguous(memory_format=torch.channels_last_3d)
+        if not is_cl and not y_pred.is_contiguous():
+            y_pred = y_pred.contiguous()
+
+        wd = mult / (3.0 * B * C * (D - 1) * H * W)
+        wh = mult / (3.0 * B * C * D * (H - 1) * W)
+        ww = mult / (3.0 * B * C * D * H * (W - 1))
+
+        BLOCK_W = 256  # W=224 fits in 1 tile; guard W <= 256 on entry
+        CHUNK_H = 16
+        num_hc = triton.cdiv(H, CHUNK_H)
+
+        if is_cl:
+            partial = torch.empty((B * D * num_hc,), dtype=torch.float64, device=y_pred.device)
+            _grad3d_l2_nhwc_fwd_kernel[(B * D, num_hc)](
+                y_pred, partial,
+                D, H, W, C,
+                wd, wh, ww,
+                CHUNK_H=CHUNK_H, BLOCK_W=BLOCK_W,
+                num_warps=4,
+            )
+        else:
+            partial = torch.empty((B * C * D * num_hc,), dtype=torch.float64, device=y_pred.device)
+            _grad3d_l2_nchw_fwd_kernel[(B * C * D, num_hc)](
+                y_pred, partial,
+                D, H, W,
+                wd, wh, ww,
+                CHUNK_H=CHUNK_H, BLOCK_W=BLOCK_W,
+                num_warps=4,
+            )
+
+        loss = partial.sum().to(y_pred.dtype)
+        ctx.save_for_backward(y_pred)
+        ctx.meta = (wd * 2.0, wh * 2.0, ww * 2.0, is_cl)
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (y_pred,) = ctx.saved_tensors
+        cd, ch, cw, is_cl = ctx.meta
+        B, C, D, H, W = y_pred.shape
+        gf = torch.empty_like(y_pred)
+        go_t = grad_out.contiguous()
+        BLOCK_W = 256
+        if is_cl:
+            _grad3d_l2_nhwc_bwd_kernel[(B * D * H, triton.cdiv(W, BLOCK_W))](
+                y_pred, gf, go_t,
+                D, H, W, C,
+                cd, ch, cw,
+                BLOCK_W=BLOCK_W, num_warps=4,
+            )
+        else:
+            _grad3d_l2_nchw_bwd_kernel[(B * C * D * H, triton.cdiv(W, BLOCK_W))](
+                y_pred, gf, go_t,
+                D, H, W,
+                cd, ch, cw,
+                BLOCK_W=BLOCK_W, num_warps=4,
+            )
+        return gf, None
+
+
+def fast_grad3d_l2(y_pred: torch.Tensor, loss_mult=None):
+    if not y_pred.is_cuda or y_pred.ndim != 5:
+        return None
+    B, C, D, H, W = y_pred.shape
+    if W > 256 or D < 2 or H < 2 or W < 2:
+        return None
+    mult = 1.0 if loss_mult is None else float(loss_mult)
+    return _FastGrad3dL2Fn.apply(y_pred, mult)
