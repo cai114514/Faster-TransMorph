@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.nn.functional as F
 from torch.autograd import Variable
@@ -288,6 +289,12 @@ class NCC_vxm(torch.nn.Module):
 
         # set window size
         win = [9] * ndims if self.win is None else self.win
+
+        if ndims == 3 and os.environ.get("TM_FAST_NCC") == "1":
+            from fast_ops import fast_ncc_3d
+            fast_out = fast_ncc_3d(Ii, Ji, win)
+            if fast_out is not None:
+                return fast_out
 
         # compute filters
         sum_filt = torch.ones([1, 1, *win]).to("cuda")
