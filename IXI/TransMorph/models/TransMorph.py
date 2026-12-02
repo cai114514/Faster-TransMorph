@@ -451,9 +451,14 @@ class PatchEmbed(nn.Module):
         x = self.proj(x)  # B C Wh Ww Wt
         if self.norm is not None:
             Wh, Ww, Wt = x.size(2), x.size(3), x.size(4)
-            x = x.flatten(2).transpose(1, 2)
-            x = self.norm(x)
-            x = x.transpose(1, 2).view(-1, self.embed_dim, Wh, Ww, Wt)
+            if os.environ.get("TM_CHANNELS_LAST") == "1" and x.is_contiguous(memory_format=torch.channels_last_3d):
+                x = x.permute(0, 2, 3, 4, 1).reshape(-1, Wh * Ww * Wt, self.embed_dim)
+                x = self.norm(x)
+                x = x.view(-1, Wh, Ww, Wt, self.embed_dim).permute(0, 4, 1, 2, 3)
+            else:
+                x = x.flatten(2).transpose(1, 2)
+                x = self.norm(x)
+                x = x.transpose(1, 2).view(-1, self.embed_dim, Wh, Ww, Wt)
 
         return x
 
@@ -675,10 +680,14 @@ class SwinTransformer(nn.Module):
         elif self.spe:
             x = (x + self.pos_embd(x)).flatten(2).transpose(1, 2)
         else:
-            x = x.flatten(2).transpose(1, 2)
+            if os.environ.get("TM_CHANNELS_LAST") == "1" and x.is_contiguous(memory_format=torch.channels_last_3d):
+                x = x.permute(0, 2, 3, 4, 1).reshape(x.size(0), Wh * Ww * Wt, x.size(1))
+            else:
+                x = x.flatten(2).transpose(1, 2)
         x = self.pos_drop(x)
 
         outs = []
+        use_cl = (os.environ.get("TM_CHANNELS_LAST") == "1")
         for i in range(self.num_layers):
             layer = self.layers[i]
             x_out, H, W, T, x, Wh, Ww, Wt = layer(x, Wh, Ww, Wt)
@@ -686,7 +695,9 @@ class SwinTransformer(nn.Module):
                 norm_layer = getattr(self, f'norm{i}')
                 x_out = norm_layer(x_out)
 
-                out = x_out.view(-1, H, W, T, self.num_features[i]).permute(0, 4, 1, 2, 3).contiguous()
+                out = x_out.view(-1, H, W, T, self.num_features[i]).permute(0, 4, 1, 2, 3)
+                if not use_cl:
+                    out = out.contiguous()
                 outs.append(out)
         return outs
 
@@ -759,6 +770,8 @@ class DecoderBlock(nn.Module):
 
     def forward(self, x, skip=None):
         x = self.up(x)
+        if os.environ.get("TM_CHANNELS_LAST") == "1" and not x.is_contiguous(memory_format=torch.channels_last_3d):
+            x = x.to(memory_format=torch.channels_last_3d)
         if skip is not None:
             x = torch.cat([x, skip], dim=1)
         x = self.conv1(x)
@@ -860,34 +873,48 @@ class TransMorph(nn.Module):
         )
         self.spatial_trans = SpatialTransformer(config.img_size)
         self.avg_pool = nn.AvgPool3d(3, stride=2, padding=1)
+        if os.environ.get("TM_CHANNELS_LAST") == "1":
+            for m in self.modules():
+                if isinstance(m, nn.Conv3d):
+                    m.weight.data = m.weight.data.to(memory_format=torch.channels_last_3d)
 
     def forward(self, x):
+        use_bf16 = (os.environ.get("TM_BF16") == "1") and x.is_cuda
+        use_cl = (os.environ.get("TM_CHANNELS_LAST") == "1") and x.is_cuda
         source = x[:, 0:1, :, :]
-        if self.if_convskip:
-            x_s0 = x.clone()
-            x_s1 = self.avg_pool(x)
-            f4 = self.c1(x_s1)
-            f5 = self.c2(x_s0)
-        else:
-            f4 = None
-            f5 = None
+        x_work = x.to(memory_format=torch.channels_last_3d) if use_cl else x
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            if self.if_convskip:
+                x_s0 = x_work if use_cl else x.clone()
+                x_s1 = self.avg_pool(x_work)
+                if use_cl and not x_s1.is_contiguous(memory_format=torch.channels_last_3d):
+                    x_s1 = x_s1.to(memory_format=torch.channels_last_3d)
+                f4 = self.c1(x_s1)
+                f5 = self.c2(x_s0)
+            else:
+                f4 = None
+                f5 = None
 
-        out_feats = self.transformer(x)
+            out_feats = self.transformer(x_work)
 
-        if self.if_transskip:
-            f1 = out_feats[-2]
-            f2 = out_feats[-3]
-            f3 = out_feats[-4]
-        else:
-            f1 = None
-            f2 = None
-            f3 = None
-        x = self.up0(out_feats[-1], f1)
-        x = self.up1(x, f2)
-        x = self.up2(x, f3)
-        x = self.up3(x, f4)
-        x = self.up4(x, f5)
-        flow = self.reg_head(x)
+            if self.if_transskip:
+                f1 = out_feats[-2]
+                f2 = out_feats[-3]
+                f3 = out_feats[-4]
+            else:
+                f1 = None
+                f2 = None
+                f3 = None
+            x = self.up0(out_feats[-1], f1)
+            x = self.up1(x, f2)
+            x = self.up2(x, f3)
+            x = self.up3(x, f4)
+            x = self.up4(x, f5)
+            flow = self.reg_head(x)
+        if use_bf16:
+            flow = flow.float()
+        if use_cl:
+            flow = flow.contiguous()
         out = self.spatial_trans(source, flow)
         return out, flow
 
