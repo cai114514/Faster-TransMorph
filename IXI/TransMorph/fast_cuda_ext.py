@@ -658,6 +658,27 @@ __global__ void rpb_mask_fwd_kernel(
     out[((int64_t)bh * N + i) * N_pad + j] = val;
 }
 
+__global__ void rpb_add_mask_vec2_kernel(
+    const __nv_bfloat16* __restrict__ rpb_tmp,  // (nH, N, N_pad)
+    const __nv_bfloat16* __restrict__ mask,     // (nW, N, N) (N even)
+    __nv_bfloat16* __restrict__ out,            // (B_out, nH, N, N_pad)
+    int B_out, int nH, int N, int N_pad, int nW
+) {
+    int bh = blockIdx.x;
+    int i = blockIdx.y;
+    int j2 = threadIdx.x;  // 0 .. N/2 - 1
+    int N2 = N >> 1;
+    if (j2 >= N2) return;
+    int b = bh / nH;
+    int h = bh % nH;
+    int mw = b % nW;
+    __nv_bfloat162 rv = reinterpret_cast<const __nv_bfloat162*>(rpb_tmp + ((int64_t)h * N + i) * N_pad)[j2];
+    __nv_bfloat162 mv = reinterpret_cast<const __nv_bfloat162*>(mask + ((int64_t)mw * N + i) * N)[j2];
+    float2 rf = __bfloat1622float2(rv);
+    float2 mf = __bfloat1622float2(mv);
+    reinterpret_cast<__nv_bfloat162*>(out + ((int64_t)bh * N + i) * N_pad)[j2] = __floats2bfloat162_rn(rf.x + mf.x, rf.y + mf.y);
+}
+
 __global__ void rpb_bwd_reduce_b_kernel(
     const __nv_bfloat16* __restrict__ dy,
     float* __restrict__ dy_sum,
@@ -1241,11 +1262,24 @@ torch::Tensor rpb_mask_fwd(torch::Tensor table, torch::Tensor rpb_idx, c10::opti
     if (has_mask) {
         auto mc = mask->contiguous();
         int nW = mc.size(0);
-        rpb_mask_fwd_kernel<true><<<grid, 256, 0, stream>>>(
-            table.data_ptr<float>(), rpb_idx.data_ptr<int64_t>(),
-            reinterpret_cast<const __nv_bfloat16*>(mc.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(buf.data_ptr()),
-            B_out, nH, N, N_pad, nW);
+        if ((N & 1) == 0 && (N_pad & 1) == 0) {
+            auto rpb_tmp = torch::empty({nH, N, N_pad}, table.options().dtype(at::kBFloat16));
+            rpb_mask_fwd_kernel<false><<<dim3(nH, N), 256, 0, stream>>>(
+                table.data_ptr<float>(), rpb_idx.data_ptr<int64_t>(),
+                nullptr, reinterpret_cast<__nv_bfloat16*>(rpb_tmp.data_ptr()),
+                1, nH, N, N_pad, 1);
+            rpb_add_mask_vec2_kernel<<<grid, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(rpb_tmp.data_ptr()),
+                reinterpret_cast<const __nv_bfloat16*>(mc.data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(buf.data_ptr()),
+                B_out, nH, N, N_pad, nW);
+        } else {
+            rpb_mask_fwd_kernel<true><<<grid, 256, 0, stream>>>(
+                table.data_ptr<float>(), rpb_idx.data_ptr<int64_t>(),
+                reinterpret_cast<const __nv_bfloat16*>(mc.data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(buf.data_ptr()),
+                B_out, nH, N, N_pad, nW);
+        }
     } else {
         rpb_mask_fwd_kernel<false><<<grid, 256, 0, stream>>>(
             table.data_ptr<float>(), rpb_idx.data_ptr<int64_t>(),
@@ -1332,6 +1366,613 @@ std::vector<torch::Tensor> ln_bf16_bwd(torch::Tensor x, torch::Tensor dy, torch:
     ln_bwd_reduce_kernel<<<(C + 255) / 256, 256, 0, stream>>>(part_dw.data_ptr<float>(), part_db.data_ptr<float>(), dw.data_ptr<float>(), db.data_ptr<float>(), num_splits, C);
     return {dx, dw, db};
 }
+
+// =========================================================================
+// PART C: Vectorized uint4 Decoder Kernels (Upsample2x+SkipCat & INorm3d+LeakyReLU)
+// =========================================================================
+
+__device__ __forceinline__ void dh_interp_u4(
+    const uint4* __restrict__ xu,
+    int64_t d0h0, int64_t d0h1, int64_t d1h0, int64_t d1h1,
+    int64_t w_off,
+    float out_x[4], float out_y[4]
+) {
+    uint4 v00 = xu[d0h0 + w_off];
+    uint4 v01 = xu[d0h1 + w_off];
+    uint4 v10 = xu[d1h0 + w_off];
+    uint4 v11 = xu[d1h1 + w_off];
+    const __nv_bfloat162* p00 = reinterpret_cast<const __nv_bfloat162*>(&v00);
+    const __nv_bfloat162* p01 = reinterpret_cast<const __nv_bfloat162*>(&v01);
+    const __nv_bfloat162* p10 = reinterpret_cast<const __nv_bfloat162*>(&v10);
+    const __nv_bfloat162* p11 = reinterpret_cast<const __nv_bfloat162*>(&v11);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 f00 = __bfloat1622float2(p00[k]);
+        float2 f01 = __bfloat1622float2(p01[k]);
+        float2 f10 = __bfloat1622float2(p10[k]);
+        float2 f11 = __bfloat1622float2(p11[k]);
+        out_x[k] = 0.75f * (0.75f * f00.x + 0.25f * f01.x) + 0.25f * (0.75f * f10.x + 0.25f * f11.x);
+        out_y[k] = 0.75f * (0.75f * f00.y + 0.25f * f01.y) + 0.25f * (0.75f * f10.y + 0.25f * f11.y);
+    }
+}
+
+__global__ void upsample2x_cat_fwd_2w_u4_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ skip,
+    __nv_bfloat16* __restrict__ y,
+    int B, int D, int H, int W, int C_in, int C_skip
+) {
+    int C_out_u4 = (C_in + C_skip) >> 3;
+    int C_in_u4 = C_in >> 3;
+    int C_skip_u4 = C_skip >> 3;
+    int OD = D * 2, OH = H * 2, OW = W * 2;
+
+    int lin = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lin >= W * C_out_u4) return;
+    int iw = lin / C_out_u4;
+    int cu = lin % C_out_u4;
+    int oh = blockIdx.y;
+    int bod = blockIdx.z;
+    int b = bod / OD;
+    int od = bod % OD;
+
+    int64_t row = ((int64_t)b * OD + od) * OH + oh;
+    uint4* yu = reinterpret_cast<uint4*>(y) + row * OW * C_out_u4;
+
+    if (cu >= C_in_u4) {
+        int su = cu - C_in_u4;
+        const uint4* su_ptr = reinterpret_cast<const uint4*>(skip) + row * OW * C_skip_u4;
+        yu[(int64_t)(iw * 2 + 0) * C_out_u4 + cu] = su_ptr[(int64_t)(iw * 2 + 0) * C_skip_u4 + su];
+        yu[(int64_t)(iw * 2 + 1) * C_out_u4 + cu] = su_ptr[(int64_t)(iw * 2 + 1) * C_skip_u4 + su];
+        return;
+    }
+
+    int id0 = od >> 1;
+    int id1 = (od & 1) ? min(id0 + 1, D - 1) : max(id0 - 1, 0);
+    int ih0 = oh >> 1;
+    int ih1 = (oh & 1) ? min(ih0 + 1, H - 1) : max(ih0 - 1, 0);
+    int iw_l = max(iw - 1, 0);
+    int iw_r = min(iw + 1, W - 1);
+
+    const uint4* xu = reinterpret_cast<const uint4*>(x);
+    int64_t s_w = C_in_u4;
+    int64_t s_h = (int64_t)W * s_w;
+    int64_t s_d = (int64_t)H * s_h;
+    int64_t xb = (int64_t)b * D * s_d + cu;
+
+    int64_t d0h0 = xb + (int64_t)id0 * s_d + (int64_t)ih0 * s_h;
+    int64_t d0h1 = xb + (int64_t)id0 * s_d + (int64_t)ih1 * s_h;
+    int64_t d1h0 = xb + (int64_t)id1 * s_d + (int64_t)ih0 * s_h;
+    int64_t d1h1 = xb + (int64_t)id1 * s_d + (int64_t)ih1 * s_h;
+
+    float lx[4], ly[4], mx[4], my[4], rx[4], ry[4];
+    dh_interp_u4(xu, d0h0, d0h1, d1h0, d1h1, (int64_t)iw_l * s_w, lx, ly);
+    dh_interp_u4(xu, d0h0, d0h1, d1h0, d1h1, (int64_t)iw   * s_w, mx, my);
+    dh_interp_u4(xu, d0h0, d0h1, d1h0, d1h1, (int64_t)iw_r * s_w, rx, ry);
+
+    uint4 out0, out1;
+    __nv_bfloat162* op0 = reinterpret_cast<__nv_bfloat162*>(&out0);
+    __nv_bfloat162* op1 = reinterpret_cast<__nv_bfloat162*>(&out1);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        op0[k] = __floats2bfloat162_rn(0.75f * mx[k] + 0.25f * lx[k], 0.75f * my[k] + 0.25f * ly[k]);
+        op1[k] = __floats2bfloat162_rn(0.75f * mx[k] + 0.25f * rx[k], 0.75f * my[k] + 0.25f * ry[k]);
+    }
+    yu[(int64_t)(iw * 2 + 0) * C_out_u4 + cu] = out0;
+    yu[(int64_t)(iw * 2 + 1) * C_out_u4 + cu] = out1;
+}
+
+__global__ void upsample2x_cat_bwd_w_skip_u4_kernel(
+    const __nv_bfloat16* __restrict__ dy,
+    __nv_bfloat16* __restrict__ tmp_w,
+    __nv_bfloat16* __restrict__ dskip,
+    int B, int D, int H, int W, int C_in, int C_skip
+) {
+    int C_out_u4 = (C_in + C_skip) >> 3;
+    int C_in_u4 = C_in >> 3;
+    int C_skip_u4 = C_skip >> 3;
+    int OD = D * 2, OH = H * 2, OW = W * 2;
+
+    int lin = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lin >= W * C_out_u4) return;
+    int iw = lin / C_out_u4;
+    int cu = lin % C_out_u4;
+    int oh = blockIdx.y;
+    int bod = blockIdx.z;
+    int64_t row = (int64_t)bod * OH + oh;
+
+    const uint4* dyu = reinterpret_cast<const uint4*>(dy) + row * OW * C_out_u4;
+
+    if (cu >= C_in_u4) {
+        int su = cu - C_in_u4;
+        uint4* dsu = reinterpret_cast<uint4*>(dskip) + row * OW * C_skip_u4;
+        dsu[(int64_t)(iw * 2 + 0) * C_skip_u4 + su] = dyu[(int64_t)(iw * 2 + 0) * C_out_u4 + cu];
+        dsu[(int64_t)(iw * 2 + 1) * C_skip_u4 + su] = dyu[(int64_t)(iw * 2 + 1) * C_out_u4 + cu];
+        return;
+    }
+
+    float w0 = (iw == 0) ? 1.0f : 0.75f;
+    float w1 = (iw == W - 1) ? 1.0f : 0.75f;
+    uint4 a0 = dyu[(int64_t)(iw * 2 + 0) * C_out_u4 + cu];
+    uint4 a1 = dyu[(int64_t)(iw * 2 + 1) * C_out_u4 + cu];
+    uint4 am = (iw > 0) ? dyu[(int64_t)(iw * 2 - 1) * C_out_u4 + cu] : make_uint4(0, 0, 0, 0);
+    uint4 ap = (iw < W - 1) ? dyu[(int64_t)(iw * 2 + 2) * C_out_u4 + cu] : make_uint4(0, 0, 0, 0);
+
+    const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&a0);
+    const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&a1);
+    const __nv_bfloat162* pm = reinterpret_cast<const __nv_bfloat162*>(&am);
+    const __nv_bfloat162* pp = reinterpret_cast<const __nv_bfloat162*>(&ap);
+
+    uint4 out_u4;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 f0 = __bfloat1622float2(p0[k]);
+        float2 f1 = __bfloat1622float2(p1[k]);
+        float2 fm = __bfloat1622float2(pm[k]);
+        float2 fp = __bfloat1622float2(pp[k]);
+        float rx = w0 * f0.x + w1 * f1.x + (iw > 0 ? 0.25f * fm.x : 0.0f) + (iw < W - 1 ? 0.25f * fp.x : 0.0f);
+        float ry = w0 * f0.y + w1 * f1.y + (iw > 0 ? 0.25f * fm.y : 0.0f) + (iw < W - 1 ? 0.25f * fp.y : 0.0f);
+        op[k] = __floats2bfloat162_rn(rx, ry);
+    }
+    reinterpret_cast<uint4*>(tmp_w)[(row * W + iw) * C_in_u4 + cu] = out_u4;
+}
+
+__global__ void upsample2x_bwd_dh_u4_kernel(
+    const __nv_bfloat16* __restrict__ tmp_w,
+    __nv_bfloat16* __restrict__ dx,
+    int B, int D, int H, int W, int C_in
+) {
+    int C_in_u4 = C_in >> 3;
+    int OD = D * 2, OH = H * 2;
+    int lin = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lin >= W * C_in_u4) return;
+    int iw = lin / C_in_u4;
+    int cu = lin % C_in_u4;
+    int ih = blockIdx.y;
+    int bd = blockIdx.z;
+    int b = bd / D;
+    int id = bd % D;
+
+    int64_t s_h = (int64_t)W * C_in_u4;
+    int64_t s_d = (int64_t)OH * s_h;
+    int64_t base = (int64_t)b * OD * s_d + (int64_t)iw * C_in_u4 + cu;
+    const uint4* tu = reinterpret_cast<const uint4*>(tmp_w);
+
+    int d_idx[4] = {2 * id - 1, 2 * id, 2 * id + 1, 2 * id + 2};
+    float dw[4] = {
+        (id > 0) ? 0.25f : 0.0f,
+        (id == 0) ? 1.0f : 0.75f,
+        (id == D - 1) ? 1.0f : 0.75f,
+        (id < D - 1) ? 0.25f : 0.0f
+    };
+    int h_idx[4] = {2 * ih - 1, 2 * ih, 2 * ih + 1, 2 * ih + 2};
+    float hw[4] = {
+        (ih > 0) ? 0.25f : 0.0f,
+        (ih == 0) ? 1.0f : 0.75f,
+        (ih == H - 1) ? 1.0f : 0.75f,
+        (ih < H - 1) ? 0.25f : 0.0f
+    };
+
+    float acc_x[4] = {0, 0, 0, 0}, acc_y[4] = {0, 0, 0, 0};
+    #pragma unroll
+    for (int di = 0; di < 4; ++di) {
+        if (dw[di] == 0.0f) continue;
+        int64_t d_off = base + (int64_t)d_idx[di] * s_d;
+        #pragma unroll
+        for (int hi = 0; hi < 4; ++hi) {
+            if (hw[hi] == 0.0f) continue;
+            float wgt = dw[di] * hw[hi];
+            uint4 v = tu[d_off + (int64_t)h_idx[hi] * s_h];
+            const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&v);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f = __bfloat1622float2(vp[k]);
+                acc_x[k] = fmaf(wgt, f.x, acc_x[k]);
+                acc_y[k] = fmaf(wgt, f.y, acc_y[k]);
+            }
+        }
+    }
+    uint4 out_u4;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) op[k] = __floats2bfloat162_rn(acc_x[k], acc_y[k]);
+    int64_t dst_off = (((int64_t)bd * H + ih) * W + iw) * C_in_u4 + cu;
+    reinterpret_cast<uint4*>(dx)[dst_off] = out_u4;
+}
+
+__global__ void inorm_nhwc_stats_u4_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    double* __restrict__ part_sum,
+    double* __restrict__ part_sum2,
+    int B, int S, int C, int num_splits
+) {
+    __shared__ double s_sum[16][16];
+    int sp = blockIdx.x;
+    int bc = blockIdx.y;
+    int c_blocks = C >> 4;
+    int b = bc / c_blocks;
+    int c_base = (bc % c_blocks) << 4;
+
+    int tid = threadIdx.x;
+    int half = tid & 1;
+    int v_lane = tid >> 1;
+
+    int chunk = (S + num_splits - 1) / num_splits;
+    int s_start = sp * chunk;
+    int s_end = min(s_start + chunk, S);
+
+    int C_u4 = C >> 3;
+    const uint4* xu = reinterpret_cast<const uint4*>(x) + (int64_t)b * S * C_u4 + (c_base >> 3) + half;
+
+    float a1[8] = {0,0,0,0,0,0,0,0};
+    float a2[8] = {0,0,0,0,0,0,0,0};
+
+    for (int s = s_start + v_lane; s < s_end; s += 128) {
+        uint4 v = xu[(int64_t)s * C_u4];
+        const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 f = __bfloat1622float2(vp[k]);
+            a1[2*k]   += f.x; a2[2*k]   = fmaf(f.x, f.x, a2[2*k]);
+            a1[2*k+1] += f.y; a2[2*k+1] = fmaf(f.y, f.y, a2[2*k+1]);
+        }
+    }
+
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        double d1 = (double)a1[k];
+        double d2 = (double)a2[k];
+        #pragma unroll
+        for (int mask = 16; mask >= 2; mask >>= 1) {
+            d1 += __shfl_xor_sync(0xffffffff, d1, mask);
+            d2 += __shfl_xor_sync(0xffffffff, d2, mask);
+        }
+        if (lane < 2) {
+            s_sum[warp_id * 2 + 0][lane * 8 + k] = d1;
+            s_sum[warp_id * 2 + 1][lane * 8 + k] = d2;
+        }
+    }
+    __syncthreads();
+    if (tid < 16) {
+        double t1 = 0.0, t2 = 0.0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            t1 += s_sum[w * 2 + 0][tid];
+            t2 += s_sum[w * 2 + 1][tid];
+        }
+        int64_t out_off = ((int64_t)b * num_splits + sp) * C + c_base + tid;
+        part_sum[out_off] = t1;
+        part_sum2[out_off] = t2;
+    }
+}
+
+__global__ void inorm_stats_reduce_kernel(
+    const double* __restrict__ part_sum,
+    const double* __restrict__ part_sum2,
+    float* __restrict__ mean_out,
+    float* __restrict__ rstd_out,
+    int B, int C, int num_splits, int S, float eps
+) {
+    int bc = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bc >= B * C) return;
+    int b = bc / C;
+    int c = bc % C;
+    double s1 = 0.0, s2 = 0.0;
+    for (int sp = 0; sp < num_splits; ++sp) {
+        int64_t off = ((int64_t)b * num_splits + sp) * C + c;
+        s1 += part_sum[off];
+        s2 += part_sum2[off];
+    }
+    double inv_s = 1.0 / (double)S;
+    double mean = s1 * inv_s;
+    double var = s2 * inv_s - mean * mean;
+    if (var < 0.0) var = 0.0;
+    mean_out[bc] = (float)mean;
+    rstd_out[bc] = (float)(1.0 / sqrt(var + (double)eps));
+}
+
+__global__ void inorm_nhwc_fwd_apply_u4_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ mean_in,
+    const float* __restrict__ rstd_in,
+    __nv_bfloat16* __restrict__ y,
+    int S, int C, float neg_slope
+) {
+    int C_u4 = C >> 3;
+    int total_b = S * C_u4;
+    int lin = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lin >= total_b) return;
+    int b = blockIdx.y;
+    int cu = lin % C_u4;
+    int c0 = cu << 3;
+    const float* mp = mean_in + (int64_t)b * C + c0;
+    const float* rp = rstd_in + (int64_t)b * C + c0;
+
+    int64_t idx = (int64_t)b * total_b + lin;
+    uint4 v = reinterpret_cast<const uint4*>(x)[idx];
+    const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&v);
+    uint4 out_u4;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 f = __bfloat1622float2(vp[k]);
+        float y0 = (f.x - mp[2*k]) * rp[2*k];
+        float y1 = (f.y - mp[2*k+1]) * rp[2*k+1];
+        y0 = (y0 >= 0.0f) ? y0 : (y0 * neg_slope);
+        y1 = (y1 >= 0.0f) ? y1 : (y1 * neg_slope);
+        op[k] = __floats2bfloat162_rn(y0, y1);
+    }
+    reinterpret_cast<uint4*>(y)[idx] = out_u4;
+}
+
+__global__ void inorm_nhwc_bwd_reduce_u4_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ dy,
+    const float* __restrict__ mean_in,
+    const float* __restrict__ rstd_in,
+    double* __restrict__ part_s1,
+    double* __restrict__ part_s2,
+    int B, int S, int C, int num_splits, float neg_slope
+) {
+    __shared__ double s_buf[16][16];
+    int sp = blockIdx.x;
+    int bc = blockIdx.y;
+    int c_blocks = C >> 4;
+    int b = bc / c_blocks;
+    int c_base = (bc % c_blocks) << 4;
+
+    int tid = threadIdx.x;
+    int half = tid & 1;
+    int v_lane = tid >> 1;
+
+    int chunk = (S + num_splits - 1) / num_splits;
+    int s_start = sp * chunk;
+    int s_end = min(s_start + chunk, S);
+
+    int C_u4 = C >> 3;
+    int64_t b_off = (int64_t)b * S * C_u4 + (c_base >> 3) + half;
+    const uint4* xu = reinterpret_cast<const uint4*>(x) + b_off;
+    const uint4* dyu = reinterpret_cast<const uint4*>(dy) + b_off;
+
+    int c0 = c_base + half * 8;
+    float mv[8], rv[8], a1[8], a2[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        mv[k] = mean_in[(int64_t)b * C + c0 + k];
+        rv[k] = rstd_in[(int64_t)b * C + c0 + k];
+        a1[k] = 0.0f;
+        a2[k] = 0.0f;
+    }
+
+    for (int s = s_start + v_lane; s < s_end; s += 128) {
+        uint4 xv = xu[(int64_t)s * C_u4];
+        uint4 gv = dyu[(int64_t)s * C_u4];
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 xf = __bfloat1622float2(xp[k]);
+            float2 gf = __bfloat1622float2(gp[k]);
+            float xh0 = (xf.x - mv[2*k]) * rv[2*k];
+            float xh1 = (xf.y - mv[2*k+1]) * rv[2*k+1];
+            float d0 = (xh0 >= 0.0f) ? gf.x : (gf.x * neg_slope);
+            float d1 = (xh1 >= 0.0f) ? gf.y : (gf.y * neg_slope);
+            a1[2*k]   += d0; a2[2*k]   = fmaf(d0, xh0, a2[2*k]);
+            a1[2*k+1] += d1; a2[2*k+1] = fmaf(d1, xh1, a2[2*k+1]);
+        }
+    }
+
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        double d1 = (double)a1[k];
+        double d2 = (double)a2[k];
+        #pragma unroll
+        for (int mask = 16; mask >= 2; mask >>= 1) {
+            d1 += __shfl_xor_sync(0xffffffff, d1, mask);
+            d2 += __shfl_xor_sync(0xffffffff, d2, mask);
+        }
+        if (lane < 2) {
+            s_buf[warp_id * 2 + 0][lane * 8 + k] = d1;
+            s_buf[warp_id * 2 + 1][lane * 8 + k] = d2;
+        }
+    }
+    __syncthreads();
+    if (tid < 16) {
+        double t1 = 0.0, t2 = 0.0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            t1 += s_buf[w * 2 + 0][tid];
+            t2 += s_buf[w * 2 + 1][tid];
+        }
+        int64_t out_off = ((int64_t)b * num_splits + sp) * C + c_base + tid;
+        part_s1[out_off] = t1;
+        part_s2[out_off] = t2;
+    }
+}
+
+__global__ void inorm_bwd_sum_reduce_kernel(
+    const double* __restrict__ part_s1,
+    const double* __restrict__ part_s2,
+    float* __restrict__ s1_out,
+    float* __restrict__ s2_out,
+    int B, int C, int num_splits, int S
+) {
+    int bc = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bc >= B * C) return;
+    int b = bc / C;
+    int c = bc % C;
+    double t1 = 0.0, t2 = 0.0;
+    for (int sp = 0; sp < num_splits; ++sp) {
+        int64_t off = ((int64_t)b * num_splits + sp) * C + c;
+        t1 += part_s1[off];
+        t2 += part_s2[off];
+    }
+    double inv_s = 1.0 / (double)S;
+    s1_out[bc] = (float)(t1 * inv_s);
+    s2_out[bc] = (float)(t2 * inv_s);
+}
+
+__global__ void inorm_nhwc_bwd_apply_u4_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ dy,
+    const float* __restrict__ mean_in,
+    const float* __restrict__ rstd_in,
+    const float* __restrict__ s1_in,
+    const float* __restrict__ s2_in,
+    __nv_bfloat16* __restrict__ dx,
+    int S, int C, float neg_slope
+) {
+    int C_u4 = C >> 3;
+    int total_b = S * C_u4;
+    int lin = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lin >= total_b) return;
+    int b = blockIdx.y;
+    int cu = lin % C_u4;
+    int c0 = cu << 3;
+    const float* mp = mean_in + (int64_t)b * C + c0;
+    const float* rp = rstd_in + (int64_t)b * C + c0;
+    const float* p1 = s1_in + (int64_t)b * C + c0;
+    const float* p2 = s2_in + (int64_t)b * C + c0;
+
+    int64_t idx = (int64_t)b * total_b + lin;
+    uint4 xv = reinterpret_cast<const uint4*>(x)[idx];
+    uint4 gv = reinterpret_cast<const uint4*>(dy)[idx];
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+    uint4 out_u4;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 xf = __bfloat1622float2(xp[k]);
+        float2 gf = __bfloat1622float2(gp[k]);
+        float xh0 = (xf.x - mp[2*k]) * rp[2*k];
+        float xh1 = (xf.y - mp[2*k+1]) * rp[2*k+1];
+        float d0 = (xh0 >= 0.0f) ? gf.x : (gf.x * neg_slope);
+        float d1 = (xh1 >= 0.0f) ? gf.y : (gf.y * neg_slope);
+        float dx0 = (d0 - p1[2*k] - xh0 * p2[2*k]) * rp[2*k];
+        float dx1 = (d1 - p1[2*k+1] - xh1 * p2[2*k+1]) * rp[2*k+1];
+        op[k] = __floats2bfloat162_rn(dx0, dx1);
+    }
+    reinterpret_cast<uint4*>(dx)[idx] = out_u4;
+}
+
+torch::Tensor up_cat_fwd(torch::Tensor x, c10::optional<torch::Tensor> skip) {
+    int B = x.size(0), C_in = x.size(1), D = x.size(2), H = x.size(3), W = x.size(4);
+    int C_skip = skip.has_value() ? skip->size(1) : 0;
+    auto y = torch::empty({B, C_in + C_skip, D * 2, H * 2, W * 2}, x.options().memory_format(at::MemoryFormat::ChannelsLast3d));
+    int C_out_u4 = (C_in + C_skip) >> 3;
+    dim3 grid((W * C_out_u4 + 255) / 256, H * 2, B * D * 2);
+    upsample2x_cat_fwd_2w_u4_kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+        skip.has_value() ? reinterpret_cast<const __nv_bfloat16*>(skip->data_ptr()) : nullptr,
+        reinterpret_cast<__nv_bfloat16*>(y.data_ptr()),
+        B, D, H, W, C_in, C_skip
+    );
+    return y;
+}
+
+std::vector<torch::Tensor> up_cat_bwd(torch::Tensor dy, int C_in, int C_skip) {
+    int B = dy.size(0), OD = dy.size(2), OH = dy.size(3), OW = dy.size(4);
+    int D = OD / 2, H = OH / 2, W = OW / 2;
+    auto tmp_w = torch::empty({B, C_in, OD, OH, W}, dy.options().memory_format(at::MemoryFormat::ChannelsLast3d));
+    auto dx = torch::empty({B, C_in, D, H, W}, dy.options().memory_format(at::MemoryFormat::ChannelsLast3d));
+    auto dskip = (C_skip > 0) ? torch::empty({B, C_skip, OD, OH, OW}, dy.options().memory_format(at::MemoryFormat::ChannelsLast3d)) : torch::Tensor();
+    auto stream = at::cuda::getCurrentCUDAStream();
+    int C_out_u4 = (C_in + C_skip) >> 3;
+    dim3 grid1((W * C_out_u4 + 255) / 256, OH, B * OD);
+    upsample2x_cat_bwd_w_skip_u4_kernel<<<grid1, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(tmp_w.data_ptr()),
+        (C_skip > 0) ? reinterpret_cast<__nv_bfloat16*>(dskip.data_ptr()) : nullptr,
+        B, D, H, W, C_in, C_skip
+    );
+    dim3 grid2((W * (C_in >> 3) + 255) / 256, H, B * D);
+    upsample2x_bwd_dh_u4_kernel<<<grid2, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(tmp_w.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(dx.data_ptr()),
+        B, D, H, W, C_in
+    );
+    return {dx, dskip};
+}
+
+std::vector<torch::Tensor> inorm_fwd_cuda(torch::Tensor x, double eps, double neg_slope) {
+    int B = x.size(0), C = x.size(1), D = x.size(2), H = x.size(3), W = x.size(4);
+    int S = D * H * W;
+    int c_blocks = C >> 4;
+    int num_splits = std::max(1, std::min((S + 1023) / 1024, (216 + B * c_blocks - 1) / (B * c_blocks)));
+    if (S >= 100000 && B * c_blocks <= 6) {
+        num_splits = std::max(num_splits, 216 / (B * c_blocks));
+    }
+    auto part_sum = torch::empty({B, num_splits, C}, x.options().dtype(at::kDouble));
+    auto part_sum2 = torch::empty({B, num_splits, C}, x.options().dtype(at::kDouble));
+    auto mean = torch::empty({B, C}, x.options().dtype(at::kFloat));
+    auto rstd = torch::empty({B, C}, x.options().dtype(at::kFloat));
+    auto y = torch::empty_like(x);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    inorm_nhwc_stats_u4_kernel<<<dim3(num_splits, B * c_blocks), 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+        part_sum.data_ptr<double>(), part_sum2.data_ptr<double>(),
+        B, S, C, num_splits
+    );
+    inorm_stats_reduce_kernel<<<(B * C + 255) / 256, 256, 0, stream>>>(
+        part_sum.data_ptr<double>(), part_sum2.data_ptr<double>(),
+        mean.data_ptr<float>(), rstd.data_ptr<float>(),
+        B, C, num_splits, S, (float)eps
+    );
+    dim3 grid_a((S * (C >> 3) + 255) / 256, B);
+    inorm_nhwc_fwd_apply_u4_kernel<<<grid_a, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+        mean.data_ptr<float>(), rstd.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(y.data_ptr()),
+        S, C, (float)neg_slope
+    );
+    return {y, mean, rstd};
+}
+
+torch::Tensor inorm_bwd_cuda(torch::Tensor x, torch::Tensor dy, torch::Tensor mean, torch::Tensor rstd, double neg_slope) {
+    int B = x.size(0), C = x.size(1), D = x.size(2), H = x.size(3), W = x.size(4);
+    int S = D * H * W;
+    int c_blocks = C >> 4;
+    int num_splits = std::max(1, std::min((S + 1023) / 1024, (216 + B * c_blocks - 1) / (B * c_blocks)));
+    if (S >= 100000 && B * c_blocks <= 6) {
+        num_splits = std::max(num_splits, 216 / (B * c_blocks));
+    }
+    auto part_s1 = torch::empty({B, num_splits, C}, x.options().dtype(at::kDouble));
+    auto part_s2 = torch::empty({B, num_splits, C}, x.options().dtype(at::kDouble));
+    auto s1 = torch::empty({B, C}, x.options().dtype(at::kFloat));
+    auto s2 = torch::empty({B, C}, x.options().dtype(at::kFloat));
+    auto dx = torch::empty_like(x);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    inorm_nhwc_bwd_reduce_u4_kernel<<<dim3(num_splits, B * c_blocks), 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr()),
+        mean.data_ptr<float>(), rstd.data_ptr<float>(),
+        part_s1.data_ptr<double>(), part_s2.data_ptr<double>(),
+        B, S, C, num_splits, (float)neg_slope
+    );
+    inorm_bwd_sum_reduce_kernel<<<(B * C + 255) / 256, 256, 0, stream>>>(
+        part_s1.data_ptr<double>(), part_s2.data_ptr<double>(),
+        s1.data_ptr<float>(), s2.data_ptr<float>(),
+        B, C, num_splits, S
+    );
+    dim3 grid_a((S * (C >> 3) + 255) / 256, B);
+    inorm_nhwc_bwd_apply_u4_kernel<<<grid_a, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr()),
+        mean.data_ptr<float>(), rstd.data_ptr<float>(),
+        s1.data_ptr<float>(), s2.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(dx.data_ptr()),
+        S, C, (float)neg_slope
+    );
+    return dx;
+}
 """
 
 _CPP_SRC = """
@@ -1353,6 +1994,11 @@ torch::Tensor rpb_mask_fwd(torch::Tensor table, torch::Tensor rpb_idx, c10::opti
 torch::Tensor rpb_bwd(torch::Tensor dy, torch::Tensor csr_offsets, torch::Tensor csr_pos, int M);
 std::vector<torch::Tensor> ln_bf16_fwd(torch::Tensor x, torch::Tensor w, torch::Tensor b, double eps);
 std::vector<torch::Tensor> ln_bf16_bwd(torch::Tensor x, torch::Tensor dy, torch::Tensor w, torch::Tensor mean, torch::Tensor rstd);
+
+torch::Tensor up_cat_fwd(torch::Tensor x, c10::optional<torch::Tensor> skip);
+std::vector<torch::Tensor> up_cat_bwd(torch::Tensor dy, int C_in, int C_skip);
+std::vector<torch::Tensor> inorm_fwd_cuda(torch::Tensor x, double eps, double neg_slope);
+torch::Tensor inorm_bwd_cuda(torch::Tensor x, torch::Tensor dy, torch::Tensor mean, torch::Tensor rstd, double neg_slope);
 """
 
 
@@ -1363,7 +2009,7 @@ def get_cuda_ext():
         if not os.environ.get("TORCH_CUDA_ARCH_LIST"):
             os.environ["TORCH_CUDA_ARCH_LIST"] = "8.0"
         _CUDA_EXT = load_inline(
-            name="tm_fast_cuda_v3",
+            name="tm_fast_cuda_v4",
             cpp_sources=_CPP_SRC,
             cuda_sources=_CUDA_SRC,
             functions=[
@@ -1384,6 +2030,10 @@ def get_cuda_ext():
                 "rpb_bwd",
                 "ln_bf16_fwd",
                 "ln_bf16_bwd",
+                "up_cat_fwd",
+                "up_cat_bwd",
+                "inorm_fwd_cuda",
+                "inorm_bwd_cuda",
             ],
             extra_cuda_cflags=["-O3", "--use_fast_math"],
             verbose=False,

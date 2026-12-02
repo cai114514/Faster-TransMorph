@@ -846,7 +846,6 @@ class Conv3dReLU(nn.Sequential):
 
     def forward(self, x):
         if self._can_fuse_inorm_lrelu and os.environ.get("TM_FAST_INORM") == "1" and x.is_cuda:
-            from fast_ops import fast_instancenorm3d_leaky_relu
             conv = self[0]
             y = None
             if (
@@ -856,6 +855,10 @@ class Conv3dReLU(nn.Sequential):
                 from fast_conv3d import fast_conv3d_3x3x3
                 y = fast_conv3d_3x3x3(x, conv.weight, conv.bias)
             x = y if y is not None else conv(x)
+            if os.environ.get("TM_FAST_DECODER_CUDA") == "1":
+                from fast_decoder_cuda import fast_instancenorm3d_leaky_relu_cuda
+                return fast_instancenorm3d_leaky_relu_cuda(x, self._inorm_eps, self._lrelu_slope)
+            from fast_ops import fast_instancenorm3d_leaky_relu
             return fast_instancenorm3d_leaky_relu(x, self._inorm_eps, self._lrelu_slope)
         return super(Conv3dReLU, self).forward(x)
 
@@ -886,7 +889,10 @@ class DecoderBlock(nn.Module):
         self.up = nn.Upsample(scale_factor=2, mode='trilinear', align_corners=False)
 
     def forward(self, x, skip=None):
-        if os.environ.get("TM_FAST_UPSAMPLE") == "1" and x.is_cuda:
+        if os.environ.get("TM_FAST_DECODER_CUDA") == "1" and os.environ.get("TM_FAST_UPSAMPLE") == "1" and x.is_cuda:
+            from fast_decoder_cuda import fast_upsample2x_cat_cuda
+            x = fast_upsample2x_cat_cuda(x, skip)
+        elif os.environ.get("TM_FAST_UPSAMPLE") == "1" and x.is_cuda:
             from fast_ops import fast_upsample2x_cat
             x = fast_upsample2x_cat(x, skip)
         else:
