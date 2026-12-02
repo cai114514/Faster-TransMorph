@@ -382,3 +382,522 @@ def fast_ncc_3d(Ii: torch.Tensor, Ji: torch.Tensor, win):
     if (wd % 2 == 0) or (wh % 2 == 0) or (ww % 2 == 0):
         return None
     return _FastNCC3DFunction.apply(Ii, Ji, wd, wh, ww)
+
+
+# =============================================================================
+# 2. Fast Multi-Block Fused InstanceNorm3d + LeakyReLU (TM_FAST_INORM=1)
+#    Supports both contiguous NCDHW and channels_last_3d (NDHWC), fp32 & bf16.
+# =============================================================================
+
+@triton.jit
+def _inorm_nchw_stats_part_kernel(
+    x_ptr, part_sum_ptr, part_sq_ptr,
+    M, num_splits,
+    BLOCK_N: tl.constexpr,
+):
+    """Stage 1 (NCDHW): compute partial sum and sum-of-squares per (bc, split)."""
+    bc = tl.program_id(0)
+    sp = tl.program_id(1)
+
+    chunk = (M + num_splits - 1) // num_splits
+    start = sp * chunk
+    end = tl.minimum(start + chunk, M)
+    base = bc.to(tl.int64) * M
+
+    acc_s = tl.zeros([BLOCK_N], dtype=tl.float32)
+    acc_sq = tl.zeros([BLOCK_N], dtype=tl.float32)
+
+    offs = start + tl.arange(0, BLOCK_N)
+    while start < end:
+        m = offs < end
+        v = tl.load(x_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+        acc_s += v
+        acc_sq += v * v
+        start += BLOCK_N
+        offs += BLOCK_N
+
+    out_idx = bc * num_splits + sp
+    tl.store(part_sum_ptr + out_idx, tl.sum(acc_s.to(tl.float64), axis=0))
+    tl.store(part_sq_ptr + out_idx, tl.sum(acc_sq.to(tl.float64), axis=0))
+
+
+@triton.jit
+def _inorm_stats_reduce_kernel(
+    part_sum_ptr, part_sq_ptr, mean_ptr, rstd_ptr,
+    M_f64, eps_f64,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    """Stage 2: merge partial sums -> mean (fp32) and rstd (fp32) deterministically."""
+    bc = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_S)
+    m = offs < NUM_SPLITS
+    base = bc * NUM_SPLITS
+    s = tl.sum(tl.load(part_sum_ptr + base + offs, mask=m, other=0.0), axis=0)
+    sq = tl.sum(tl.load(part_sq_ptr + base + offs, mask=m, other=0.0), axis=0)
+    mu = s / M_f64
+    var = sq / M_f64 - mu * mu
+    var = tl.maximum(var, 0.0)
+    rstd = 1.0 / tl.sqrt(var + eps_f64)
+    tl.store(mean_ptr + bc, mu.to(tl.float32))
+    tl.store(rstd_ptr + bc, rstd.to(tl.float32))
+
+
+@triton.jit
+def _inorm_nchw_fwd_apply_kernel(
+    x_ptr, y_ptr, mean_ptr, rstd_ptr,
+    M, slope,
+    BLOCK_N: tl.constexpr,
+    ELEMS_PER_PROG: tl.constexpr,
+):
+    """Stage 3 (NCDHW): fused normalize + LeakyReLU."""
+    bc = tl.program_id(0)
+    blk = tl.program_id(1)
+
+    mu = tl.load(mean_ptr + bc)
+    rstd = tl.load(rstd_ptr + bc)
+    base = bc.to(tl.int64) * M
+
+    start = blk * ELEMS_PER_PROG
+    end = tl.minimum(start + ELEMS_PER_PROG, M)
+    offs = start + tl.arange(0, BLOCK_N)
+    while start < end:
+        m = offs < end
+        xv = tl.load(x_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+        xhat = (xv - mu) * rstd
+        yv = tl.where(xhat > 0.0, xhat, xhat * slope)
+        tl.store(y_ptr + base + offs, yv, mask=m)
+        start += BLOCK_N
+        offs += BLOCK_N
+
+
+@triton.jit
+def _inorm_nchw_bwd_reduce_part_kernel(
+    dy_ptr, x_ptr, mean_ptr, rstd_ptr,
+    part_g1_ptr, part_g2_ptr,
+    M, slope, num_splits,
+    BLOCK_N: tl.constexpr,
+):
+    """Backward Stage 1 (NCDHW): partial sums of g_hat and g_hat * xhat in fp64."""
+    bc = tl.program_id(0)
+    sp = tl.program_id(1)
+
+    mu = tl.load(mean_ptr + bc)
+    rstd = tl.load(rstd_ptr + bc)
+    chunk = (M + num_splits - 1) // num_splits
+    start = sp * chunk
+    end = tl.minimum(start + chunk, M)
+    base = bc.to(tl.int64) * M
+
+    acc1 = tl.zeros([BLOCK_N], dtype=tl.float32)
+    acc2 = tl.zeros([BLOCK_N], dtype=tl.float32)
+
+    offs = start + tl.arange(0, BLOCK_N)
+    while start < end:
+        m = offs < end
+        xv = tl.load(x_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+        dyv = tl.load(dy_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+        xhat = (xv - mu) * rstd
+        ghat = tl.where(xhat > 0.0, dyv, dyv * slope)
+        g = tl.where(m, ghat, 0.0)
+        acc1 += g
+        acc2 += g * xhat
+        start += BLOCK_N
+        offs += BLOCK_N
+
+    out_idx = bc * num_splits + sp
+    tl.store(part_g1_ptr + out_idx, tl.sum(acc1.to(tl.float64), axis=0))
+    tl.store(part_g2_ptr + out_idx, tl.sum(acc2.to(tl.float64), axis=0))
+
+
+@triton.jit
+def _inorm_bwd_reduce_merge_kernel(
+    part_g1_ptr, part_g2_ptr, s1_ptr, s2_ptr,
+    M_f64,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    """Backward Stage 2: merge partial sums -> s1, s2 (fp32)."""
+    bc = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_S)
+    m = offs < NUM_SPLITS
+    base = bc * NUM_SPLITS
+    g1 = tl.sum(tl.load(part_g1_ptr + base + offs, mask=m, other=0.0), axis=0)
+    g2 = tl.sum(tl.load(part_g2_ptr + base + offs, mask=m, other=0.0), axis=0)
+    tl.store(s1_ptr + bc, (g1 / M_f64).to(tl.float32))
+    tl.store(s2_ptr + bc, (g2 / M_f64).to(tl.float32))
+
+
+@triton.jit
+def _inorm_nchw_bwd_apply_kernel(
+    dy_ptr, x_ptr, dx_ptr,
+    mean_ptr, rstd_ptr, s1_ptr, s2_ptr,
+    M, slope,
+    BLOCK_N: tl.constexpr,
+    ELEMS_PER_PROG: tl.constexpr,
+):
+    """Backward Stage 3 (NCDHW): compute dx = rstd * (ghat - s1 - xhat * s2)."""
+    bc = tl.program_id(0)
+    blk = tl.program_id(1)
+
+    mu = tl.load(mean_ptr + bc)
+    rstd = tl.load(rstd_ptr + bc)
+    s1 = tl.load(s1_ptr + bc)
+    s2 = tl.load(s2_ptr + bc)
+    base = bc.to(tl.int64) * M
+
+    start = blk * ELEMS_PER_PROG
+    end = tl.minimum(start + ELEMS_PER_PROG, M)
+    offs = start + tl.arange(0, BLOCK_N)
+    while start < end:
+        m = offs < end
+        xv = tl.load(x_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+        dyv = tl.load(dy_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+        xhat = (xv - mu) * rstd
+        ghat = tl.where(xhat > 0.0, dyv, dyv * slope)
+        dxv = rstd * (ghat - s1 - xhat * s2)
+        tl.store(dx_ptr + base + offs, dxv, mask=m)
+        start += BLOCK_N
+        offs += BLOCK_N
+
+
+# --- NDHWC (channels_last_3d) fused InstanceNorm3d + LeakyReLU kernels ---
+# Memory layout is (B, M, C) contiguous!
+
+@triton.jit
+def _inorm_nhwc_stats_part_kernel(
+    x_ptr, part_sum_ptr, part_sq_ptr,
+    M, C, num_splits,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Stage 1 (NDHWC): each program handles (b, c_tile, split) with coalesced C loads."""
+    b_ct = tl.program_id(0)
+    sp = tl.program_id(1)
+    num_c_tiles = (C + BLOCK_C - 1) // BLOCK_C
+    b = b_ct // num_c_tiles
+    c_tile = b_ct % num_c_tiles
+
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+
+    chunk = (M + num_splits - 1) // num_splits
+    start = sp * chunk
+    end = tl.minimum(start + chunk, M)
+    b_base = b.to(tl.int64) * M * C
+
+    acc_s = tl.zeros([BLOCK_M, BLOCK_C], dtype=tl.float32)
+    acc_sq = tl.zeros([BLOCK_M, BLOCK_C], dtype=tl.float32)
+
+    m_offs = start + tl.arange(0, BLOCK_M)
+    while start < end:
+        mm = (m_offs[:, None] < end) & c_mask[None, :]
+        ptrs = x_ptr + b_base + m_offs[:, None].to(tl.int64) * C + c_offs[None, :]
+        v = tl.load(ptrs, mask=mm, other=0.0).to(tl.float32)
+        acc_s += v
+        acc_sq += v * v
+        start += BLOCK_M
+        m_offs += BLOCK_M
+
+    # Store as (B*C, num_splits)
+    bc_offs = b * C + c_offs
+    out_ptrs = bc_offs * num_splits + sp
+    tl.store(part_sum_ptr + out_ptrs, tl.sum(acc_s.to(tl.float64), axis=0), mask=c_mask)
+    tl.store(part_sq_ptr + out_ptrs, tl.sum(acc_sq.to(tl.float64), axis=0), mask=c_mask)
+
+
+@triton.jit
+def _inorm_nhwc_fwd_apply_kernel(
+    x_ptr, y_ptr, mean_ptr, rstd_ptr,
+    M, C, slope,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    ROWS_PER_PROG: tl.constexpr,
+):
+    b_ct = tl.program_id(0)
+    blk = tl.program_id(1)
+    num_c_tiles = (C + BLOCK_C - 1) // BLOCK_C
+    b = b_ct // num_c_tiles
+    c_tile = b_ct % num_c_tiles
+
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+    bc_offs = b * C + c_offs
+    mu = tl.load(mean_ptr + bc_offs, mask=c_mask, other=0.0)
+    rstd = tl.load(rstd_ptr + bc_offs, mask=c_mask, other=1.0)
+
+    start = blk * ROWS_PER_PROG
+    end = tl.minimum(start + ROWS_PER_PROG, M)
+    b_base = b.to(tl.int64) * M * C
+
+    m_offs = start + tl.arange(0, BLOCK_M)
+    while start < end:
+        mm = (m_offs[:, None] < end) & c_mask[None, :]
+        ptrs = b_base + m_offs[:, None].to(tl.int64) * C + c_offs[None, :]
+        xv = tl.load(x_ptr + ptrs, mask=mm, other=0.0).to(tl.float32)
+        xhat = (xv - mu[None, :]) * rstd[None, :]
+        yv = tl.where(xhat > 0.0, xhat, xhat * slope)
+        tl.store(y_ptr + ptrs, yv, mask=mm)
+        start += BLOCK_M
+        m_offs += BLOCK_M
+
+
+@triton.jit
+def _inorm_nhwc_bwd_reduce_part_kernel(
+    dy_ptr, x_ptr, mean_ptr, rstd_ptr,
+    part_g1_ptr, part_g2_ptr,
+    M, C, slope, num_splits,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    b_ct = tl.program_id(0)
+    sp = tl.program_id(1)
+    num_c_tiles = (C + BLOCK_C - 1) // BLOCK_C
+    b = b_ct // num_c_tiles
+    c_tile = b_ct % num_c_tiles
+
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+    bc_offs = b * C + c_offs
+    mu = tl.load(mean_ptr + bc_offs, mask=c_mask, other=0.0)
+    rstd = tl.load(rstd_ptr + bc_offs, mask=c_mask, other=1.0)
+
+    chunk = (M + num_splits - 1) // num_splits
+    start = sp * chunk
+    end = tl.minimum(start + chunk, M)
+    b_base = b.to(tl.int64) * M * C
+
+    acc1 = tl.zeros([BLOCK_M, BLOCK_C], dtype=tl.float32)
+    acc2 = tl.zeros([BLOCK_M, BLOCK_C], dtype=tl.float32)
+
+    m_offs = start + tl.arange(0, BLOCK_M)
+    while start < end:
+        mm = (m_offs[:, None] < end) & c_mask[None, :]
+        ptrs = b_base + m_offs[:, None].to(tl.int64) * C + c_offs[None, :]
+        xv = tl.load(x_ptr + ptrs, mask=mm, other=0.0).to(tl.float32)
+        dyv = tl.load(dy_ptr + ptrs, mask=mm, other=0.0).to(tl.float32)
+        xhat = (xv - mu[None, :]) * rstd[None, :]
+        ghat = tl.where(xhat > 0.0, dyv, dyv * slope)
+        g = tl.where(mm, ghat, 0.0)
+        acc1 += g
+        acc2 += g * xhat
+        start += BLOCK_M
+        m_offs += BLOCK_M
+
+    out_ptrs = bc_offs * num_splits + sp
+    tl.store(part_g1_ptr + out_ptrs, tl.sum(acc1.to(tl.float64), axis=0), mask=c_mask)
+    tl.store(part_g2_ptr + out_ptrs, tl.sum(acc2.to(tl.float64), axis=0), mask=c_mask)
+
+
+@triton.jit
+def _inorm_nhwc_bwd_apply_kernel(
+    dy_ptr, x_ptr, dx_ptr,
+    mean_ptr, rstd_ptr, s1_ptr, s2_ptr,
+    M, C, slope,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    ROWS_PER_PROG: tl.constexpr,
+):
+    b_ct = tl.program_id(0)
+    blk = tl.program_id(1)
+    num_c_tiles = (C + BLOCK_C - 1) // BLOCK_C
+    b = b_ct // num_c_tiles
+    c_tile = b_ct % num_c_tiles
+
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+    bc_offs = b * C + c_offs
+    mu = tl.load(mean_ptr + bc_offs, mask=c_mask, other=0.0)
+    rstd = tl.load(rstd_ptr + bc_offs, mask=c_mask, other=1.0)
+    s1 = tl.load(s1_ptr + bc_offs, mask=c_mask, other=0.0)
+    s2 = tl.load(s2_ptr + bc_offs, mask=c_mask, other=0.0)
+
+    start = blk * ROWS_PER_PROG
+    end = tl.minimum(start + ROWS_PER_PROG, M)
+    b_base = b.to(tl.int64) * M * C
+
+    m_offs = start + tl.arange(0, BLOCK_M)
+    while start < end:
+        mm = (m_offs[:, None] < end) & c_mask[None, :]
+        ptrs = b_base + m_offs[:, None].to(tl.int64) * C + c_offs[None, :]
+        xv = tl.load(x_ptr + ptrs, mask=mm, other=0.0).to(tl.float32)
+        dyv = tl.load(dy_ptr + ptrs, mask=mm, other=0.0).to(tl.float32)
+        xhat = (xv - mu[None, :]) * rstd[None, :]
+        ghat = tl.where(xhat > 0.0, dyv, dyv * slope)
+        dxv = rstd[None, :] * (ghat - s1[None, :] - xhat * s2[None, :])
+        tl.store(dx_ptr + ptrs, dxv, mask=mm)
+        start += BLOCK_M
+        m_offs += BLOCK_M
+
+
+def _choose_splits(num_groups: int, M: int, min_elems_per_split: int = 8192) -> int:
+    target_blocks = 432  # 4 waves on 108 SMs
+    splits = max(1, (target_blocks + num_groups - 1) // num_groups)
+    max_splits = max(1, M // min_elems_per_split)
+    splits = min(splits, max_splits, 256)
+    # Round to power of 2 <= 256 for clean compile specialization
+    p = 1
+    while p * 2 <= splits:
+        p *= 2
+    return p
+
+
+def _choose_nhwc_block_c(C: int) -> int:
+    if C <= 16:
+        return 16
+    if C <= 32:
+        return 32
+    return 64
+
+
+class _FastInstanceNorm3dLeakyReLUFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, eps: float, slope: float):
+        B, C, D, H, W = x.shape
+        M = D * H * W
+        BC = B * C
+        is_cl = x.is_contiguous(memory_format=torch.channels_last_3d)
+        if not is_cl and not x.is_contiguous():
+            x = x.contiguous()
+
+        mean = torch.empty((BC,), dtype=torch.float32, device=x.device)
+        rstd = torch.empty((BC,), dtype=torch.float32, device=x.device)
+
+        if is_cl:
+            BLOCK_C = _choose_nhwc_block_c(C)
+            BLOCK_M = 1024 // BLOCK_C  # 64 for C=16, 32 for C=32, 16 for C>=64
+            num_c_tiles = triton.cdiv(C, BLOCK_C)
+            num_splits = _choose_splits(B * num_c_tiles, M, min_elems_per_split=4096)
+            part_sum = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
+            part_sq = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
+
+            _inorm_nhwc_stats_part_kernel[(B * num_c_tiles, num_splits)](
+                x, part_sum, part_sq,
+                M, C, num_splits,
+                BLOCK_M=BLOCK_M, BLOCK_C=BLOCK_C,
+                num_warps=4,
+            )
+            _inorm_stats_reduce_kernel[(BC,)](
+                part_sum, part_sq, mean, rstd,
+                float(M), float(eps),
+                NUM_SPLITS=num_splits, BLOCK_S=max(16, num_splits),
+                num_warps=1,
+            )
+            y = torch.empty_like(x)
+            rows_per_prog = BLOCK_M * 8
+            _inorm_nhwc_fwd_apply_kernel[(B * num_c_tiles, triton.cdiv(M, rows_per_prog))](
+                x, y, mean, rstd,
+                M, C, float(slope),
+                BLOCK_M=BLOCK_M, BLOCK_C=BLOCK_C, ROWS_PER_PROG=rows_per_prog,
+                num_warps=4,
+            )
+        else:
+            num_splits = _choose_splits(BC, M, min_elems_per_split=8192)
+            part_sum = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
+            part_sq = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
+            _inorm_nchw_stats_part_kernel[(BC, num_splits)](
+                x, part_sum, part_sq,
+                M, num_splits,
+                BLOCK_N=1024,
+                num_warps=4,
+            )
+            _inorm_stats_reduce_kernel[(BC,)](
+                part_sum, part_sq, mean, rstd,
+                float(M), float(eps),
+                NUM_SPLITS=num_splits, BLOCK_S=max(16, num_splits),
+                num_warps=1,
+            )
+            y = torch.empty_like(x)
+            elems_per_prog = 8192
+            _inorm_nchw_fwd_apply_kernel[(BC, triton.cdiv(M, elems_per_prog))](
+                x, y, mean, rstd,
+                M, float(slope),
+                BLOCK_N=1024, ELEMS_PER_PROG=elems_per_prog,
+                num_warps=4,
+            )
+
+        ctx.save_for_backward(x, mean, rstd)
+        ctx.slope = float(slope)
+        ctx.is_cl = is_cl
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, mean, rstd = ctx.saved_tensors
+        slope = ctx.slope
+        is_cl = ctx.is_cl
+        B, C, D, H, W = x.shape
+        M = D * H * W
+        BC = B * C
+
+        if is_cl:
+            if not grad_out.is_contiguous(memory_format=torch.channels_last_3d):
+                grad_out = grad_out.contiguous(memory_format=torch.channels_last_3d)
+            BLOCK_C = _choose_nhwc_block_c(C)
+            BLOCK_M = 1024 // BLOCK_C
+            num_c_tiles = triton.cdiv(C, BLOCK_C)
+            num_splits = _choose_splits(B * num_c_tiles, M, min_elems_per_split=4096)
+            part_g1 = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
+            part_g2 = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
+            s1 = torch.empty((BC,), dtype=torch.float32, device=x.device)
+            s2 = torch.empty((BC,), dtype=torch.float32, device=x.device)
+
+            _inorm_nhwc_bwd_reduce_part_kernel[(B * num_c_tiles, num_splits)](
+                grad_out, x, mean, rstd,
+                part_g1, part_g2,
+                M, C, slope, num_splits,
+                BLOCK_M=BLOCK_M, BLOCK_C=BLOCK_C,
+                num_warps=4,
+            )
+            _inorm_bwd_reduce_merge_kernel[(BC,)](
+                part_g1, part_g2, s1, s2,
+                float(M),
+                NUM_SPLITS=num_splits, BLOCK_S=max(16, num_splits),
+                num_warps=1,
+            )
+            dx = torch.empty_like(x)
+            rows_per_prog = BLOCK_M * 8
+            _inorm_nhwc_bwd_apply_kernel[(B * num_c_tiles, triton.cdiv(M, rows_per_prog))](
+                grad_out, x, dx,
+                mean, rstd, s1, s2,
+                M, C, slope,
+                BLOCK_M=BLOCK_M, BLOCK_C=BLOCK_C, ROWS_PER_PROG=rows_per_prog,
+                num_warps=4,
+            )
+        else:
+            if not grad_out.is_contiguous():
+                grad_out = grad_out.contiguous()
+            num_splits = _choose_splits(BC, M, min_elems_per_split=8192)
+            part_g1 = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
+            part_g2 = torch.empty((BC, num_splits), dtype=torch.float64, device=x.device)
+            s1 = torch.empty((BC,), dtype=torch.float32, device=x.device)
+            s2 = torch.empty((BC,), dtype=torch.float32, device=x.device)
+
+            _inorm_nchw_bwd_reduce_part_kernel[(BC, num_splits)](
+                grad_out, x, mean, rstd,
+                part_g1, part_g2,
+                M, slope, num_splits,
+                BLOCK_N=1024,
+                num_warps=4,
+            )
+            _inorm_bwd_reduce_merge_kernel[(BC,)](
+                part_g1, part_g2, s1, s2,
+                float(M),
+                NUM_SPLITS=num_splits, BLOCK_S=max(16, num_splits),
+                num_warps=1,
+            )
+            dx = torch.empty_like(x)
+            elems_per_prog = 8192
+            _inorm_nchw_bwd_apply_kernel[(BC, triton.cdiv(M, elems_per_prog))](
+                grad_out, x, dx,
+                mean, rstd, s1, s2,
+                M, slope,
+                BLOCK_N=1024, ELEMS_PER_PROG=elems_per_prog,
+                num_warps=4,
+            )
+        return dx, None, None
+
+
+def fast_instancenorm3d_leaky_relu(x: torch.Tensor, eps: float = 1e-5, slope: float = 0.01):
+    """Fused multi-block InstanceNorm3d (affine=False) + LeakyReLU."""
+    return _FastInstanceNorm3dLeakyReLUFn.apply(x, eps, slope)

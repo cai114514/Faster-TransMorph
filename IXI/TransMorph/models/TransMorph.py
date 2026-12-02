@@ -18,6 +18,7 @@ jchen245@jhmi.edu
 Johns Hopkins University
 '''
 
+import os
 import torch
 import torch.nn as nn
 import torch.utils.checkpoint as checkpoint
@@ -719,6 +720,16 @@ class Conv3dReLU(nn.Sequential):
             nm = nn.BatchNorm3d(out_channels)
 
         super(Conv3dReLU, self).__init__(conv, nm, relu)
+        self._can_fuse_inorm_lrelu = (not use_batchnorm)
+        self._inorm_eps = nm.eps if not use_batchnorm else 1e-5
+        self._lrelu_slope = relu.negative_slope
+
+    def forward(self, x):
+        if self._can_fuse_inorm_lrelu and os.environ.get("TM_FAST_INORM") == "1" and x.is_cuda:
+            from fast_ops import fast_instancenorm3d_leaky_relu
+            x = self[0](x)
+            return fast_instancenorm3d_leaky_relu(x, self._inorm_eps, self._lrelu_slope)
+        return super(Conv3dReLU, self).forward(x)
 
 
 class DecoderBlock(nn.Module):
