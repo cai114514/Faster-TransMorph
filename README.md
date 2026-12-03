@@ -83,6 +83,20 @@ Full experiment log and rejected directions: [`WORK_LOG.md`](WORK_LOG.md).
 | `step_delta_norm_late` (`[10, 20]`) | `3.07e-2` | `-4.74e-2` | `-1.54σ` | `within` |
 | `param_shift_late` (`[15, 20]`) | `9.86e-2` | `+1.20e-1` | `+1.22σ` | `within` |
 
+### 3. End-to-End 10-Epoch Validation & Precision-vs-Kernel Ablation ([`results/e2e_summary.json`](results/e2e_summary.json))
+Full 10-epoch training (`403 steps/epoch × 10 = 4,030 steps`, `IXI_data` 403 train / 58 val, `160×192×224`, `Adam(lr=1e-4, amsgrad=True)` with upstream 500-epoch poly LR decay) on 1× A800-80GB: sandwich `ref_a → opt → ref_b`, plus `ref_bf16_amp` (upstream + `TM_BF16=1` only, no custom kernels) and `ref_fp32_notf32` (strict IEEE FP32 upstream with `allow_tf32=False`). Every final checkpoint is evaluated in a clean subprocess with **all `TM_*` flags OFF** using unmodified upstream FP32 inference (`infer_TransMorph.py` 46-class bilinear one-hot Dice, 30-structure VOI Dice, and Jacobian folding `% |J_φ| ≤ 0` across all 58 IXI Val subjects; affine raw Dice = `0.3013`):
+
+| Arm | Seed | Total 10-ep Train Wall | Steady Epoch (`ep 2–9`) | Peak GPU Mem | Final Train Loss | Upstream Val `Dice46` | Upstream Val `VOI30` | `% \|J_φ\| ≤ 0` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ref_a` (upstream default, `cudnn.allow_tf32=True`) | 42 | `2565.9s` | `257.0s` (`637.7 ms/it`) | `12.33 GiB` | `-0.0595` | `0.2792 ± 0.0243` *(stalled)* | `0.3782` | `0.0000%` |
+| `ref_b` (upstream default, `cudnn.allow_tf32=True`) | 43 | `2617.0s` | `260.3s` (`645.8 ms/it`) | `12.33 GiB` | `-0.0577` | `0.3013 ± 0.0277` *(stalled)* | `0.4093` | `0.0000%` |
+| `ref_bf16_amp` (upstream + `TM_BF16=1` only) | 42 | `2196.1s` (`1.18×`) | `220.5s` (`1.17×`) | `9.00 GiB` | `-0.0611` | `0.3158 ± 0.0286` *(stalled)* | `0.4269` | `0.0000%` |
+| `ref_fp32_notf32` (strict FP32, `allow_tf32=False`) | 42 | `6985.0s` | `698.2s` (`1732.4 ms/it`) | `20.62 GiB` | `-0.2139` | `0.4860 ± 0.0343` | `0.6505` | `1.8067%` |
+| **`opt` (`configs/r9_decoder_cuda.json`)** | **42** | **`441.3s` (`5.87×` / `15.83×`)** | **`35.47s` (`7.29×` / `19.68×`, `88.0 ms/it`)** | **`5.93 GiB` (`−51.9%` / `−71.3%`)** | **`-0.2168`** | **`0.4945 ± 0.0335`** | **`0.6594`** | **`1.5165%`** |
+
+- **Speedup & precision-vs-kernel breakdown**: Against the default A800 upstream baseline, steady-state (`ep 2–9`) E2E speedup is **`7.291×`** (`258.62s → 35.47s/epoch`, matching the frozen judge's `7.2772×`), and full 10-epoch wall time including cold CUDA/Triton compilation is **`5.872×`** (`2591.4s → 441.3s`). Enabling **BF16 autocast alone** (`ref_bf16_amp`) yields only **`1.17×`** steady (`1.18×` wall), whereas the 11 custom CUDA/Triton kernels + `channels_last_3d` fusion deliver **`6.22×`** on top of BF16.
+- **Upstream Ampere TF32 `NCC_vxm` cancellation & strict FP32 convergence parity**: Under PyTorch's default `cudnn.allow_tf32=True` on A800, upstream `NCC_vxm`'s dense `9×9×9` `F.conv3d` suffers catastrophic cancellation in `I2_sum - u_I·I_sum` (single-step gradient norm inflates ~10×: `0.03766` vs FP64 `0.003858`, cosine similarity vs FP64 = **`0.0951`**), stalling `ref_a`/`ref_b`/`ref_bf16_amp` near raw affine accuracy. Disabling TF32 (`ref_fp32_notf32`) restores exact gradients (`cos = 0.999824`) and convergence (`VOI30 = 0.6505`, `Dice46 = 0.4860`), while our FP32/FP64 Triton `TM_FAST_NCC` achieves **`cos = 1.000000`** vs FP64 ground truth, matches/slightly edges strict-FP32 convergence (`VOI30 = 0.6594`, `Dice46 = 0.4945`, lower folding `1.52%` vs `1.81%`), and runs **`19.68×`** faster steady-state (**`15.83×`** whole 10-epoch wall, `−71.3%` memory) than the convergent strict-FP32 upstream baseline.
+
 ---
 
 ## Scope & Usage Notes
