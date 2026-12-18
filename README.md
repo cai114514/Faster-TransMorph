@@ -1,6 +1,6 @@
 # Faster-TransMorph
 
-**7.28× faster 3D brain MRI deformable registration training** (`631.04 → 86.72 ms/iteration`) with **−53.7% peak GPU memory** (`12.09 → 5.59 GiB`) and **statistical trajectory equivalence** (0 diagnostic violations across 1,884 tensors; all 5 trajectory endpoints within `4.0σ`, max $|z| = 2.43\sigma$).
+**7.28× faster 3D brain MRI deformable registration training** (`631.04 → 86.72 ms/iteration` vs default upstream on A800; **`4.39×`** fair speedup vs a working FP32-NCC upstream baseline; **`5.87×`** whole 10-epoch E2E wall speedup including compilation) with **−53.7% peak GPU memory** (`12.09 → 5.59 GiB`, `−57.2%` reserved) and **Tier N2 statistical trajectory equivalence** against working (TF32-off / FP32-NCC) upstream (0 diagnostic violations across 1,884 tensors; all 5 trajectory endpoints within `4.0σ`, max $|z| = 2.43\sigma$).
 
 Optimized from [`junyuchen245/TransMorph`](https://github.com/junyuchen245/TransMorph) @ [`6357a1d7`](https://github.com/junyuchen245/TransMorph/commit/6357a1d7fc44c36db9b1d1ccaa372409253142cf) (MIT License) using [ResearchBoost-Agent](https://github.com/DAGroup-PKU/ResearchBoost-Agent) (Antigravity `agy` + Gemini 4 Neon High, goal mode) under a frozen, tamper-evident judge (`evaluator_sha256: 8746f3f2efd14cac7ea09c28f5814daed367806edfa7927ca71a7a5aa4f70a15`).
 
@@ -12,16 +12,22 @@ Optimized from [`junyuchen245/TransMorph`](https://github.com/junyuchen245/Trans
 
 Workload: **IXI 3D brain MRI unsupervised deformable registration** (`TransMorph`, 46.8M params, volume `160 × 192 × 224`, `batch_size = 1`, `NCC_vxm` 9×9×9 + `Grad3d` L2 loss, `Adam(lr=1e-4, amsgrad=True)`), single **NVIDIA A800-SXM4-80GB** (CUDA 12.8, PyTorch `2.8.0+cu128`, cuDNN `91002`, Triton `3.4.0`, Python `3.11.18`).
 
-| Metric | Upstream Baseline (FP32) | **Faster-TransMorph (`configs/r9_decoder_cuda.json`)** | Improvement |
+| Metric | Upstream Baseline | **Faster-TransMorph (`configs/r9_decoder_cuda.json`)** | Improvement |
 |---|---:|---:|---:|
-| **Final Sandwich Step Time** (`ref_a → cand → ref_b`, 40 steps) | `631.04 ms/iter` (`ref_a 631.09`, `ref_b 630.99`) | **`86.72 ms/iter`** | **`7.2772×`** (`ref_spread 0.01%`) |
+| **Final Sandwich Step Time vs Default Upstream** (`ref_a → cand → ref_b`, 40 steps) | `631.04 ms/iter` (`ref_a 631.09`, `ref_b 630.99`) | **`86.72 ms/iter`** | **`7.2772×`** (`ref_spread 0.01%`) |
+| **Fair Steady-State Speedup vs Working FP32-NCC Upstream** (R1 `TM_FAST_NCC=1` only) | `380.58 ms/iter` | **`86.72 ms/iter`** | **`4.39×`** (`4.3886×`) |
+| **Whole 10-Epoch E2E Wall Time** (4,030 steps, incl. cold CUDA/Triton compile) | `2591.4s` (default) / `6985.0s` (strict FP32, `allow_tf32=False`) | **`441.3s`** | **`5.87×`** vs default / **`15.83×`** vs strict FP32 |
 | **Peak GPU Memory Allocated** | `12.091 GiB` | **`5.593 GiB`** | **`−53.7%`** |
 | **Peak GPU Memory Reserved** | `15.730 GiB` | **`6.738 GiB`** | **`−57.2%`** |
-| **Correctness Gate** (`bench.py check --final`) | Reference (`N1` due to 3D `grid_sample` `atomicAdd`) | **`PASS`** (measured `N1` / logical `N2`, `equivalent`) | **0 violations / 1,884 tensors; max `\|z\| = 2.43σ`** (`< 4.0σ`) |
+| **Correctness Gate** (`bench.py check --final`) | Working FP32-NCC / TF32-off reference (`N1` due to 3D `grid_sample` `atomicAdd`) | **`PASS` — Tier N2** (`equivalent`) | **0 violations / 1,884 tensors; max `\|z\| = 2.43σ`** (`< 3.0σ` & `< 4.0σ`) |
 | **Switches-Off Equivalence** (`config: null`) | Reference | **`PASS`** | 0 exact failures, 0 diagnostic violations |
 
 - **Judged commit & tag**: [`rba-final-verified`](../../releases/tag/rba-final-verified) (`dc02661`, `source_digest: 11505fed91e93af90a9a2f8761f85c0833579d6725e4070ff6b16f41a06028e6`) with [`configs/r9_decoder_cuda.json`](configs/r9_decoder_cuda.json).
-- **Precision tier note**: The judge's measured tier is `N1`, while enabling `TM_BF16=1` (BF16 autocast in `TransMorph.forward` with FP32 master weights, optimizer state, `SpatialTransformer`, `NCC_vxm`, and `Grad3d`) is logically a **Tier N2** precision change, validated by Gate 3 statistical trajectory equivalence.
+- **Equivalence & fair-baseline framing**: On NVIDIA Ampere (A800), PyTorch's default `cudnn.allow_tf32=True` causes catastrophic cancellation in upstream `NCC_vxm`'s dense `9×9×9` `F.conv3d`, stalling default upstream training near raw affine Dice (`0.279–0.301`). Accordingly, our numerical equivalence and 10-epoch convergence parity are established against **working (TF32-off / FP32-NCC) upstream** rather than the broken Ampere default. Alongside the frozen judge's **`7.28×`** headline vs default upstream, we therefore report **`4.39×`** steady-state speedup on A800 against a working FP32-NCC upstream baseline (`380.58 → 86.72 ms/iter`), **`5.87×`** whole 10-epoch E2E wall speedup (`2591.4s → 441.3s`), and **`19.68×`** steady / **`15.83×`** whole-run E2E vs strict `allow_tf32=False` upstream (`6985.0s → 441.3s`).
+- **Precision tier & `--use_fast_math` disclosure (Tier N2)**: Although the judge script records `measured_tier = N1`, this case is classified as **Tier N2** because:
+  1. `TM_BF16=1` runs the `TransMorph` encoder, decoder, and flow head under BF16 autocast (while master weights, Adam state, `SpatialTransformer`, `NCC_vxm`, and `Grad3d` remain in FP32/FP64).
+  2. `IXI/TransMorph/fast_cuda_ext.py` compiles its custom CUDA extension (`tm_fast_cuda_v4`, covering small-channel Conv3d `cin2`/`reg`, Swin V2 kernels, BF16 LayerNorm, and vectorized decoder Upsample+SkipCat / InstanceNorm3d+LeakyReLU) with `extra_cuda_cflags=["-O3", "--use_fast_math"]` (the Triton FP32/FP64 `NCC_vxm` loss kernel does not use `--use_fast_math`).
+  Both choices are validated by Gate 3 statistical trajectory equivalence (`max |z| = 2.43σ`) and 10-epoch E2E convergence parity against strict FP32 (`allow_tf32=False`) upstream.
 - **Default behavior untouched**: Every optimization is gated behind off-by-default environment flags (`TM_*`). With all flags unset, the code follows the unmodified upstream path.
 
 ---
@@ -94,14 +100,14 @@ Full 10-epoch training (`403 steps/epoch × 10 = 4,030 steps`, `IXI_data` 403 tr
 | `ref_fp32_notf32` (strict FP32, `allow_tf32=False`) | 42 | `6985.0s` | `698.2s` (`1732.4 ms/it`) | `20.62 GiB` | `-0.2139` | `0.4860 ± 0.0343` | `0.6505` | `1.8067%` |
 | **`opt` (`configs/r9_decoder_cuda.json`)** | **42** | **`441.3s` (`5.87×` / `15.83×`)** | **`35.47s` (`7.29×` / `19.68×`, `88.0 ms/it`)** | **`5.93 GiB` (`−51.9%` / `−71.3%`)** | **`-0.2168`** | **`0.4945 ± 0.0335`** | **`0.6594`** | **`1.5165%`** |
 
-- **Speedup & precision-vs-kernel breakdown**: Against the default A800 upstream baseline, steady-state (`ep 2–9`) E2E speedup is **`7.291×`** (`258.62s → 35.47s/epoch`, matching the frozen judge's `7.2772×`), and full 10-epoch wall time including cold CUDA/Triton compilation is **`5.872×`** (`2591.4s → 441.3s`). Enabling **BF16 autocast alone** (`ref_bf16_amp`) yields only **`1.17×`** steady (`1.18×` wall), whereas the 11 custom CUDA/Triton kernels + `channels_last_3d` fusion deliver **`6.22×`** on top of BF16.
-- **Upstream Ampere TF32 `NCC_vxm` cancellation & strict FP32 convergence parity**: Under PyTorch's default `cudnn.allow_tf32=True` on A800, upstream `NCC_vxm`'s dense `9×9×9` `F.conv3d` suffers catastrophic cancellation in `I2_sum - u_I·I_sum` (single-step gradient norm inflates ~10×: `0.03766` vs FP64 `0.003858`, cosine similarity vs FP64 = **`0.0951`**), stalling `ref_a`/`ref_b`/`ref_bf16_amp` near raw affine accuracy. Disabling TF32 (`ref_fp32_notf32`) restores exact gradients (`cos = 0.999824`) and convergence (`VOI30 = 0.6505`, `Dice46 = 0.4860`), while our FP32/FP64 Triton `TM_FAST_NCC` achieves **`cos = 1.000000`** vs FP64 ground truth, matches/slightly edges strict-FP32 convergence (`VOI30 = 0.6594`, `Dice46 = 0.4945`, lower folding `1.52%` vs `1.81%`), and runs **`19.68×`** faster steady-state (**`15.83×`** whole 10-epoch wall, `−71.3%` memory) than the convergent strict-FP32 upstream baseline.
+- **Speedup & precision-vs-kernel breakdown**: Against the default A800 upstream baseline, steady-state (`ep 2–9`) E2E speedup is **`7.291×`** (`258.62s → 35.47s/epoch`, matching the frozen judge's `7.2772×`), and full 10-epoch wall time including cold CUDA/Triton compilation is **`5.872×`** (`2591.4s → 441.3s`). Against a working FP32-NCC upstream baseline (R1 `TM_FAST_NCC=1` only, `380.58 ms/iter`), the fair steady-state speedup on A800 is **`4.39×`** (`380.58 → 86.72 ms/iter`). Enabling **BF16 autocast alone** (`ref_bf16_amp`) yields only **`1.17×`** steady (`1.18×` wall), whereas the 11 custom CUDA/Triton kernels + `channels_last_3d` fusion deliver **`6.22×`** on top of BF16.
+- **Equivalence to working (TF32-off / FP32-NCC) upstream & Ampere TF32 `NCC_vxm` diagnostic**: Under PyTorch's default `cudnn.allow_tf32=True` on A800, upstream `NCC_vxm`'s dense `9×9×9` `F.conv3d` suffers catastrophic cancellation in `I2_sum - u_I·I_sum` (single-step gradient norm inflates ~10×: `0.03766` vs FP64 `0.003858`, cosine similarity vs FP64 = **`0.0951`**), stalling `ref_a`/`ref_b`/`ref_bf16_amp` near raw affine accuracy. Disabling TF32 (`ref_fp32_notf32`) restores exact gradients (`cos = 0.999824`) and converges (`VOI30 = 0.6505`, `Dice46 = 0.4860`), while our FP32/FP64 Triton `TM_FAST_NCC` achieves **`cos = 1.000000`** vs FP64 ground truth, matches/slightly edges working strict-FP32 upstream convergence (`VOI30 = 0.6594`, `Dice46 = 0.4945`, lower folding `1.52%` vs `1.81%`), and runs **`19.68×`** faster steady-state (**`15.83×`** whole 10-epoch wall, `−71.3%` memory) than the convergent strict-FP32 upstream baseline. Both the E2E runner ([`scripts/run_transmorph_e2e.py`](scripts/run_transmorph_e2e.py)) and the NCC gradient cosine diagnostic ([`scripts/diagnose_ncc_tf32.py`](scripts/diagnose_ncc_tf32.py)) are committed in `scripts/`.
 
 ---
 
 ## Scope & Usage Notes
 
-- **CUDA architecture**: `IXI/TransMorph/fast_cuda_ext.py` defaults `TORCH_CUDA_ARCH_LIST="8.0"` (NVIDIA A800/A100) only when `TORCH_CUDA_ARCH_LIST` is not already set in the environment; set `TORCH_CUDA_ARCH_LIST` explicitly on non-Ampere GPUs.
+- **CUDA architecture & compiler flags**: `IXI/TransMorph/fast_cuda_ext.py` defaults `TORCH_CUDA_ARCH_LIST="8.0"` (NVIDIA A800/A100) only when `TORCH_CUDA_ARCH_LIST` is not already set in the environment (set `TORCH_CUDA_ARCH_LIST` explicitly on non-Ampere GPUs), and compiles the CUDA extension with `extra_cuda_cflags=["-O3", "--use_fast_math"]`.
 - **Timing scope**: Measurements cover steady-state training iterations on the IXI 3D brain MRI registration workload (`160×192×224`, `batch_size=1`) on 1× A800-80GB. All optimizations sit behind off-by-default `TM_*` flags; leave them unset to run the unmodified upstream code.
 
 ---
@@ -122,6 +128,12 @@ ASSETS=/path/to/transmorph_assets CUDA_VISIBLE_DEVICES=0 bash scripts/reproduce.
 
 # Sandwich final evaluation (Reference A -> Candidate -> Reference B)
 ASSETS=/path/to/transmorph_assets CUDA_VISIBLE_DEVICES=0 bash scripts/reproduce.sh final
+
+# 10-epoch end-to-end training & upstream FP32 validation
+ASSETS=/path/to/transmorph_assets python3 scripts/run_transmorph_e2e.py --gpu 0 --epochs 10 --include-fp32-notf32
+
+# Single-step NCC_vxm TF32 vs FP32 vs Triton gradient cosine diagnostic against FP64
+ASSETS=/path/to/transmorph_assets CUDA_VISIBLE_DEVICES=0 $ASSETS/env/bin/python scripts/diagnose_ncc_tf32.py
 ```
 
 ### 3. Run Training Directly with Optimizations Enabled
@@ -149,7 +161,10 @@ Faster-TransMorph/
 ├── formulation/                   # 7 acceptance controls, traj_loo.json, and variant/control trajectories
 ├── configs/                       # Per-round verified switch configs (final: r9_decoder_cuda.json)
 ├── results/                       # Final sandwich check.json + final_check_run/ recordings
-├── scripts/reproduce.sh           # One-command judge reproduction script
+├── scripts/
+│   ├── reproduce.sh               # One-command frozen judge reproduction script
+│   ├── run_transmorph_e2e.py      # 10-epoch multi-arm E2E training & upstream FP32 validation runner
+│   └── diagnose_ncc_tf32.py       # Single-step NCC_vxm TF32 vs FP32 vs Triton vs FP64 gradient diagnostic
 ├── judge.sha256                   # Frozen 39-file judge manifest
 ├── GOAL.md                        # Frozen optimization task specification
 ├── WORK_LOG.md                    # Complete 9-round optimization log

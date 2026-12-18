@@ -32,10 +32,19 @@ if [ ! -d "${WORK_DIR}/transmorph/.git" ]; then
   git -C "${WORK_DIR}/transmorph" checkout --detach "${OPT_REF}"
 fi
 
-# 2. Link frozen judge & calibration assets into workspace root
-ln -sfn "${REPO_ROOT}/bench" "${WORK_DIR}/bench"
-ln -sfn "${REPO_ROOT}/numerics" "${WORK_DIR}/numerics"
-ln -sfn "${REPO_ROOT}/task" "${WORK_DIR}/task"
+# 2. Copy frozen judge & calibration assets into workspace root.
+# NOTE: bench/bench.py uses Path(__file__).resolve().parent.parent as ROOT,
+# so bench/ must be a real directory inside WORK_DIR (not a symlink back to
+# REPO_ROOT, which would make bench.py look for <repo>/targets/reference).
+for d in bench numerics task; do
+  if [ -L "${WORK_DIR}/${d}" ]; then
+    echo "[reproduce] ERROR: ${WORK_DIR}/${d} is a legacy symlink from an older run." >&2
+    echo "[reproduce] Please remove it or run with a fresh WORK_DIR=/path/to/new_ws." >&2
+    exit 1
+  fi
+  mkdir -p "${WORK_DIR}/${d}"
+  cp -a "${REPO_ROOT}/${d}/." "${WORK_DIR}/${d}/"
+done
 cp -f "${REPO_ROOT}/configs/r9_decoder_cuda.json" "${WORK_DIR}/r9_decoder_cuda.json"
 
 PYTHON="${ASSETS}/env/bin/python"
