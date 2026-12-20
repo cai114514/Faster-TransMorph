@@ -1,0 +1,160 @@
+{
+  "schema": "rba-trace@1",
+  "task": "transmorph",
+  "exported_at_utc": "2026-12-20T17:08:04Z",
+  "engines": [
+    "agy"
+  ],
+  "models": [
+    "gemini-4-neon-high"
+  ],
+  "final_verdict": {
+    "status": "PASS",
+    "final": true,
+    "speedup": 7.2772,
+    "reference_s_per_iter": 0.631038,
+    "candidate_s_per_iter": 0.086715,
+    "measured_tier": "N1",
+    "verdict": "equivalent",
+    "evaluator_sha256": "8746f3f2efd14cac7ea09c28f5814daed367806edfa7927ca71a7a5aa4f70a15",
+    "source_digest": "11505fed91e93af90a9a2f8761f85c0833579d6725e4070ff6b16f41a06028e6",
+    "peak_memory": null
+  },
+  "telemetry": {
+    "session_count": 1,
+    "llm_requests": 137,
+    "input_tokens": 0,
+    "cached_input_tokens": 0,
+    "output_tokens": 0,
+    "reasoning_tokens": 0,
+    "tool_calls_total": 276,
+    "tool_calls_by_name": {
+      "run_command": 83,
+      "read_file": 71,
+      "write_file": 51,
+      "edit_file": 49,
+      "manage_task": 15,
+      "update_steps": 7
+    },
+    "first_timestamp": "2026-12-02T07:08:40+00:00",
+    "last_timestamp": "2026-12-02T09:22:18+00:00",
+    "elapsed_minutes": 133.63,
+    "raw_kb": 1873.2,
+    "compressed_kb": 420.68
+  },
+  "rounds": [
+    {
+      "index": 1,
+      "heading": "Baseline (Round 0)",
+      "outcome": "baseline",
+      "max_mentioned_speedup": 27.0
+    },
+    {
+      "index": 2,
+      "heading": "Round 1: Fused Separable 3D Box-Sum Triton Kernel for `NCC_vxm` (`TM_FAST_NCC=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 3,
+      "heading": "Round 2: Multi-Block Fused `InstanceNorm3d + LeakyReLU` Triton Kernel (`TM_FAST_INORM=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 4,
+      "heading": "Round 3: BF16 Autocast in `TransMorph.forward` (`TM_BF16=1`) + `channels_last_3d` Ablation",
+      "outcome": "pass",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 5,
+      "heading": "Round 4: Fused BF16 NDHWC Trilinear Upsample2x + SkipCat (`TM_FAST_UPSAMPLE=1`) + `TM_CHANNELS_LAST=1`",
+      "outcome": "pass",
+      "max_mentioned_speedup": 2.0
+    },
+    {
+      "index": 6,
+      "heading": "Round 5: Fused `SpatialTransformer` Grid-Norm+Flip (`TM_FAST_STN=1`) & `Grad3d` L2 (`TM_FAST_GRAD3D=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 7,
+      "heading": "Round 6: Swin Encoder Optimization (`TM_FAST_SWIN=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 8,
+      "heading": "Round 7: Custom Triton TC + Shared-Memory CUDA Conv3d Kernels (`TM_FAST_CONV3D=1`, `TM_FAST_CONV3D_CUDA=1`)",
+      "outcome": "failed_or_reverted",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 9,
+      "heading": "Round 8: Unified CUDA Swin V2 Kernels (`TM_FAST_SWIN_V2=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 10,
+      "heading": "Round 9: Vectorized `uint4` CUDA Decoder (`Upsample2x+SkipCat` & `InstanceNorm3d+LeakyReLU`) + `bf162` RPB+Mask (`TM_FAST_DECODER_CUDA=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": 2.0
+    },
+    {
+      "index": 11,
+      "heading": "Final Summary",
+      "outcome": "note",
+      "max_mentioned_speedup": 3.0
+    }
+  ],
+  "sessions": [
+    {
+      "engine": "agy",
+      "export_file": "sessions/01-agy.sanitized.jsonl.gz",
+      "lines_total": 495,
+      "lines_parsed": 495,
+      "raw_bytes": 1918159,
+      "compressed_bytes": 430780,
+      "models": [
+        "gemini-4-neon-high"
+      ],
+      "llm_requests": 137,
+      "input_tokens": 0,
+      "cached_input_tokens": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "tool_calls_total": 276,
+      "tool_calls_by_name": {
+        "run_command": 83,
+        "read_file": 71,
+        "write_file": 51,
+        "edit_file": 49,
+        "manage_task": 15,
+        "update_steps": 7
+      },
+      "first_timestamp": "2026-12-02T07:08:40+00:00",
+      "last_timestamp": "2026-12-02T09:22:18+00:00",
+      "elapsed_minutes": 133.63
+    }
+  ],
+  "artifacts": {
+    "work_log": "WORK_LOG.md",
+    "final_check": "final_check.json",
+    "judge_manifest": "judge.sha256",
+    "final_pointer": "FINAL.json",
+    "sessions": [
+      "sessions/01-agy.sanitized.jsonl.gz"
+    ]
+  },
+  "redaction_report": {
+    "counts": {
+      "path:exact": 661,
+      "path:generic": 158,
+      "term:custom": 140
+    },
+    "residual_secret_hits": 0
+  }
+}
